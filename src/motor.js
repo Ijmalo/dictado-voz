@@ -1,9 +1,9 @@
 // Hilo de reconocimiento. Carga tinyasr (WebAssembly) y el modelo, y convierte audio en palabras.
 // No sabe nada de la página: solo recibe mensajes y contesta con otros.
 //
-//   recibe  {tipo:"iniciar", motores:[recurso…], modelo, vad, parrafos, idioma}
-//           {tipo:"empezar"}  {tipo:"audio", x: Float32Array 16 kHz mono}  {tipo:"parar"}
-//           {tipo:"archivo", x: Float32Array 16 kHz mono}  {tipo:"cancelar"}
+//   recibe  {tipo:"iniciar", motores:[recurso…], modelo, vad, parrafos}
+//           {tipo:"empezar", idioma, vocabulario}  {tipo:"audio", x: Float32Array 16 kHz mono}  {tipo:"parar"}
+//           {tipo:"archivo", x: Float32Array 16 kHz mono, idioma, vocabulario}  {tipo:"cancelar"}
 //   envía   {tipo:"listo", idiomas, ms}  {tipo:"eventos", ev:[…]}  {tipo:"parado"}
 //           {tipo:"avance", hecho: 0..1}  {tipo:"archivohecho", cancelado}  {tipo:"error", fase, texto}
 //
@@ -17,7 +17,6 @@ const AHORRO = 1;
 let x = null;       // funciones exportadas por el WebAssembly
 let modelos = 0;    // puntero a tinyasr_models
 let sesion = 0;     // puntero a tinyasr_session (0: no se está dictando)
-let idioma = "es";
 let cancelado = false;
 
 const mem = () => new Uint8Array(x.memory.buffer);
@@ -64,7 +63,6 @@ async function bytes(recurso) {
 
 async function iniciar(m) {
   const t = performance.now();
-  idioma = m.idioma;
   // El primer motor que este navegador admita: van del más rápido al más compatible.
   let wasm = null;
   for (const r of m.motores) {
@@ -82,16 +80,22 @@ async function iniciar(m) {
 
   const idiomas = [];
   for (let i = 0; i < x.tinyasr_lang_count(modelos); i++) idiomas.push(leerTexto(x.tinyasr_lang(modelos, i)));
-  if (!idiomas.includes(idioma)) throw new Error("El modelo no tiene el idioma " + idioma);
   postMessage({ tipo: "listo", idiomas, ms: performance.now() - t });
 }
 
-const conIdioma = f => conBytes(new TextEncoder().encode(idioma + "\0"), l =>
-  oError((e, n) => f(l, e, n), "No se pudo empezar"));
+const conTexto = (t, f) => conBytes(new TextEncoder().encode(t + "\0"), f);
+const conIdioma = (idioma, f) => conTexto(idioma, l => oError((e, n) => f(l, e, n), "No se pudo empezar"));
 
-function empezar() {
+// Nombres propios y siglas que el modelo debe preferir. El guion suelto evita que la biblioteca junte la última palabra
+// de un término con la primera del siguiente como si fueran un nombre compuesto.
+function conVocabulario(poner, objeto, vocabulario) {
+  if (vocabulario?.length) conTexto(vocabulario.join(" - "), v => poner(objeto, v, 0, 0, 0));
+}
+
+function empezar({ idioma, vocabulario }) {
   if (sesion) terminar();
-  sesion = conIdioma((l, e, n) => x.tinyasr_session_new(modelos, l, x.tinyasr_clock(), BEAM, AHORRO, e, n));
+  sesion = conIdioma(idioma, (l, e, n) => x.tinyasr_session_new(modelos, l, x.tinyasr_clock(), BEAM, AHORRO, e, n));
+  conVocabulario(x.tinyasr_session_set_context, sesion, vocabulario);
 }
 
 const bytesDe = a => new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
@@ -112,10 +116,11 @@ function terminar() {
 
 // Una grabación entera: solo la pasada de contexto completo, por trozos de 5 s. Entre trozo y trozo se atienden los
 // mensajes pendientes, para poder cancelar.
-async function archivo(a) {
+async function archivo({ x: a, idioma, vocabulario }) {
   const TROZO = 5 * 16000;
   cancelado = false;
-  const f = conIdioma((l, e, n) => x.tinyasr_file_new(modelos, l, BEAM, e, n));
+  const f = conIdioma(idioma, (l, e, n) => x.tinyasr_file_new(modelos, l, BEAM, e, n));
+  conVocabulario(x.tinyasr_file_set_context, f, vocabulario);
   const sacar = () => {
     for (let r; (r = x.tinyasr_file_next(f));) postMessage({ tipo: "eventos", ev: [{ type: "commit", words: JSON.parse(leerTexto(r)) }] });
   };
@@ -135,10 +140,10 @@ async function archivo(a) {
 onmessage = async ({ data: m }) => {
   try {
     if (m.tipo === "iniciar") await iniciar(m);
-    else if (m.tipo === "empezar") empezar();
+    else if (m.tipo === "empezar") empezar(m);
     else if (m.tipo === "audio") audio(m.x);
     else if (m.tipo === "parar") { terminar(); postMessage({ tipo: "parado" }); }
-    else if (m.tipo === "archivo") await archivo(m.x);
+    else if (m.tipo === "archivo") await archivo(m);
     else if (m.tipo === "cancelar") cancelado = true;
   } catch (e) {
     postMessage({ tipo: "error", fase: m.tipo, texto: String(e && e.message || e) });

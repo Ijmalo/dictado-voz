@@ -1,8 +1,15 @@
-// La página: une el motor, el audio y la exportación.
+// La página: une el motor, el audio, el editor, el almacén y la exportación.
+import { HZ, Grabacion, abrirMicrofono, leerArchivo } from "./audio.js";
+import { convertir, palabraEn, unir } from "./palabras.js";
+import { crearEditor } from "./editor.js";
+import { crearReproductor, reloj } from "./reproductor.js";
+import { aDocx, aOdt, aPdf, aSrt, aTxt, fueraDelPdf } from "./exportar.js";
+import * as almacen from "./almacen.js";
 
-const IDIOMA = "es";
-const CLAVE = "dictado.texto";  // copia de seguridad del texto en este navegador
 const $ = id => document.getElementById(id);
+const todos = s => document.querySelectorAll(s);
+const icono = n => `<svg class="i" aria-hidden="true"><use href="#i-${n}"/></svg>`;
+const nuevoId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 
 // Dónde están el motor y los modelos: incrustados al final de este mismo HTML, en base64. La versión publicada en
 // https solo tendrá que cambiar esta función para descargarlos (el motor también acepta ArrayBuffer).
@@ -12,136 +19,443 @@ function recurso(nombre) {
   return datos;
 }
 
-// ---- Estado: cargando, listo, abriendo, dictando, cerrando, transcribiendo o roto ----
-
-let estado = "cargando";
-let micro = null;
-let nombre = "";        // nombre de los archivos descargados
-let borrado = null;     // texto recién borrado, por si hay que deshacer
-let base = "";          // texto que ya había al empezar
-let firmes = [];        // palabras definitivas de esta grabación
-let segundos = 0;
-
-function avisar(texto, error = false) {
-  $("estado").textContent = texto;
-  $("estado").classList.toggle("error", error);
+function hiloDe(id) {
+  return new Worker(URL.createObjectURL(new Blob([$(id).textContent], { type: "text/javascript" })));
 }
+
+// ---- Ajustes ----
+
+const ajustes = { idioma: "es", micro: "", vocabulario: [], vuelta: true, tema: "", velocidad: 1, lista: true };
+try { Object.assign(ajustes, JSON.parse(localStorage.getItem("dictado.ajustes"))); } catch { /* los de fábrica */ }
+function guardarAjustes() {
+  try { localStorage.setItem("dictado.ajustes", JSON.stringify(ajustes)); } catch { /* duran lo que la página */ }
+}
+const paraElMotor = () => ({ idioma: ajustes.idioma, vocabulario: ajustes.vocabulario });
+
+// ---- Estado ----
+
+// cargando, listo, abriendo (micrófono o archivo), dictando, cerrando (última frase), transcribiendo (un archivo o la
+// segunda vuelta) o roto
+let estado = "cargando";
+let ficha = null;       // la transcripción abierta, como en la lista
+let clips = [];         // sus grabaciones
+let clip = null;        // la elegida
+const grabaciones = new Map();  // id de clip -> Grabacion ya leída
+
+const libre = () => estado === "listo" || estado === "cargando" || estado === "roto";
 
 function cambiar(nuevo) {
   estado = nuevo;
-  const escribiendo = ["dictando", "cerrando", "transcribiendo"].includes(estado);
-  document.body.classList.toggle("dictando", estado === "dictando");
-  $("dictar").disabled = !["listo", "dictando"].includes(estado);
-  $("dictar").querySelector("span").textContent = estado === "dictando" ? "Parar" : "Dictar";
-  $("abrir").disabled = !["listo", "transcribiendo"].includes(estado);
-  $("abrir").textContent = estado === "transcribiendo" ? "Cancelar" : "Abrir audio…";
-  $("nivel").hidden = estado !== "dictando";
-  $("avance").hidden = estado !== "transcribiendo";
-  $("texto").hidden = escribiendo;
-  $("vivo").hidden = !escribiendo;
-  botonesDeTexto();
+  const dictando = estado === "dictando";
+  document.body.classList.toggle("dictando", dictando);
+  $("dictar").disabled = !["listo", "dictando"].includes(estado) && !(estado === "transcribiendo" && tarea?.vuelta);
+  $("dictar").innerHTML = dictando ? icono("square") + "<span>Parar</span>" : icono("mic") + "<span>Dictar</span>";
+  $("pausar").hidden = !dictando;
+  $("abrir").hidden = dictando || estado === "cerrando";
+  $("abrir").disabled = estado !== "listo";
+  $("tarea").hidden = estado !== "transcribiendo";
+  $("estado").textContent = { cargando: "Cargando el modelo de voz…", abriendo: "Abriendo…", cerrando: "Terminando el texto…" }[estado] || "";
+  pintarClips();
 }
 
-function botonesDeTexto() {
-  const util = !$("texto").hidden && $("texto").value.trim() !== "";
-  $("copiar").disabled = !util;
-  document.querySelectorAll("[data-formato]").forEach(b => b.disabled = !util);
-  $("borrar").textContent = borrado !== null ? "Deshacer borrado" : "Borrar";
-  $("borrar").disabled = $("texto").hidden || (!util && borrado === null);
+function avisar(texto, error = false) {
+  const a = document.createElement("div");
+  a.className = "aviso" + (error ? " error" : "");
+  a.append(Object.assign(document.createElement("span"), { textContent: texto }));
+  const x = Object.assign(document.createElement("button"), { className: "icono", innerHTML: icono("x"), title: "Cerrar" });
+  x.onclick = () => a.remove();
+  a.append(x);
+  $("avisos").append(a);
+  while ($("avisos").children.length > 3) $("avisos").firstChild.remove();
+  setTimeout(() => a.remove(), error ? 14000 : 6000);
 }
 
-// ---- Texto ----
+function confirmar(titulo, texto, si) {
+  $("conf-titulo").textContent = titulo;
+  $("conf-texto").textContent = texto;
+  $("conf-si").textContent = si;
+  const d = $("dlg-confirmar");
+  d.returnValue = "no";
+  d.showModal();
+  return new Promise(r => { d.onclose = () => r(d.returnValue === "si"); });
+}
 
-function unirPalabras(ps) {
-  let t = "";
-  for (const p of ps) {
-    if (p.text.startsWith("\n")) t = t.trimEnd() + p.text;
-    else t += (t && !t.endsWith("\n") && !p.join ? " " : "") + p.text;
+// ---- Editor ----
+
+const ed = crearEditor({
+  elemento: $("editor"),
+  alCambiar: () => { guardarPronto(); contarPalabras(); },
+  alSeleccionar: () => queueMicrotask(pintarBarra),
+  alPulsarPalabra(id) {
+    const c = clips.find(k => id.startsWith(k.id + ":"));
+    if (!c || !libre()) return;
+    const p = palabraDe(c, id);
+    if (p) elegir(c).then(() => sonido.saltar(p.a));
+  },
+});
+const palabraDe = (c, id) => {
+  const i = +id?.slice(c.id.length + 1);
+  return id?.startsWith(c.id + ":") ? c.palabras.find(p => p.i === i) || c.viejas?.find(p => p.i === i) : null;
+};
+
+const ordenes = {
+  undo: c => c.undo(), redo: c => c.redo(), bold: c => c.toggleBold(), italic: c => c.toggleItalic(), underline: c => c.toggleUnderline(),
+  strike: c => c.toggleStrike(), highlight: c => c.toggleHighlight(), bulletList: c => c.toggleBulletList(), orderedList: c => c.toggleOrderedList(),
+  blockquote: c => c.toggleBlockquote(),
+  limpiar: c => ["bold", "italic", "underline", "strike", "highlight"].reduce((k, m) => k.unsetMark(m), c).clearNodes().unsetTextAlign(),
+};
+const cadena = () => ed.editor.chain().focus();
+todos("[data-orden]").forEach(b => { b.onclick = () => ordenes[b.dataset.orden](cadena()).run(); });
+todos("[data-alinear]").forEach(b => { b.onclick = () => cadena().setTextAlign(b.dataset.alinear).run(); });
+todos("#barra button").forEach(b => { b.onmousedown = e => e.preventDefault(); b.setAttribute("aria-label", b.title); });
+$("estilo").onchange = () => {
+  const nivel = +$("estilo").value;
+  (nivel ? cadena().setHeading({ level: nivel }) : cadena().setParagraph()).run();
+};
+
+function pintarBarra() {
+  const e = ed.editor;
+  todos("[data-orden]").forEach(b => {
+    const o = b.dataset.orden;
+    if (o === "undo" || o === "redo") b.disabled = !e.can()[o]();
+    else if (o !== "limpiar") { b.classList.toggle("puesto", e.isActive(o)); b.setAttribute("aria-pressed", e.isActive(o)); }
+  });
+  todos("[data-alinear]").forEach(b => {
+    const si = e.isActive({ textAlign: b.dataset.alinear }) || b.dataset.alinear === "left" && !["center", "right", "justify"].some(a => e.isActive({ textAlign: a }));
+    b.classList.toggle("puesto", si);
+  });
+  $("estilo").value = [1, 2, 3].find(n => e.isActive("heading", { level: n })) || 0;
+}
+
+function contarPalabras() {
+  const n = ed.editor.storage.characterCount.words();
+  $("palabras").textContent = n ? `${n.toLocaleString("es")} ${n === 1 ? "palabra" : "palabras"}` : "";
+  $("copiar").disabled = $("exportar").disabled = ed.vacio();
+}
+
+// Pulsar en el hueco de debajo del texto lleva el cursor al final.
+$("papel").onclick = e => { if (e.target === $("papel") || e.target === $("editor")) ed.editor.commands.focus("end"); };
+
+// Mantiene a la vista lo que se dicta o lo que suena, sin pelearse con quien esté leyendo otra parte.
+function acompanar(donde, soloSiCerca) {
+  if (!donde) return;
+  const c = $("papel").getBoundingClientRect();
+  const fuera = donde.bottom > c.bottom - 50 ? donde.bottom - c.bottom + 90 : donde.top < c.top + 20 ? donde.top - c.top - 60 : 0;
+  if (fuera && !(soloSiCerca && Math.abs(fuera) > c.height * 0.6)) $("papel").scrollTop += fuera;
+}
+
+// ---- Guardar y abrir transcripciones ----
+
+let temporizador = 0, sinGuardar = false, sinAlmacen = false;
+
+function falloAlGuardar(e) {
+  $("guardado").textContent = "Sin guardar";
+  if (!sinAlmacen) avisar(`No puedo guardar en este navegador (${e?.name || e}). Exporta el texto antes de cerrar.`, true);
+  sinAlmacen = true;
+}
+
+function guardarPronto() {
+  if (!ficha) return;
+  sinGuardar = true;
+  $("guardado").textContent = "Guardando…";
+  clearTimeout(temporizador);
+  temporizador = setTimeout(guardarYa, 700);
+}
+
+async function guardarYa() {
+  clearTimeout(temporizador);
+  if (!sinGuardar) return;
+  sinGuardar = false;
+  const texto = ed.texto();
+  const nueva = !fichas.some(f => f.id === ficha.id);
+  if (nueva && !texto.trim() && !clips.length && !ficha.titulo) { $("guardado").textContent = ""; return; }
+  if (!ficha.tituloPropio) {
+    const linea = texto.trim().split("\n")[0];
+    const corto = linea.split(/\s+/).slice(0, 7).join(" ");
+    ficha.titulo = corto.length < linea.length ? corto.replace(/[\s.,;:]+$/, "") + "…" : corto.replace(/\.$/, "");
+    if (document.activeElement !== $("titulo")) $("titulo").value = ficha.titulo;
   }
-  return t;
+  ficha.cambiado = Date.now();
+  ficha.segundos = clips.reduce((s, c) => s + c.segundos, 0);
+  ficha.extracto = texto.slice(0, 2000);
+  if (nueva) fichas.unshift(ficha);
+  try {
+    await almacen.guardar({ ...ficha }, { id: ficha.id, contenido: ed.json(), clips });
+    if (!sinGuardar) $("guardado").textContent = "Guardado";
+  } catch (e) { falloAlGuardar(e); }
+  pintarLista();
 }
 
-// Lo nuevo sigue en la misma línea si la frase anterior quedó a medias, y si no empieza párrafo.
-function separador(antes) {
-  if (!antes || /\s$/.test(antes)) return "";
-  return /[.!?…:"»”)]$/.test(antes) && !antes.endsWith("...") ? "\n\n" : " ";
+let fichas = [];
+
+function nueva() {
+  ficha = { id: nuevoId(), titulo: "", tituloPropio: false, creado: Date.now(), cambiado: Date.now(), segundos: 0, extracto: "" };
+  mostrar(null, []);
 }
 
-function guardar(texto) {
-  try { localStorage.setItem(CLAVE, texto); } catch { /* sin almacenamiento: no hay copia de seguridad */ }
+function mostrar(contenido, suyos) {
+  clips = suyos;
+  clip = null;
+  grabaciones.clear();
+  sonido.poner(null);
+  ed.abrir(contenido);
+  $("titulo").value = ficha.titulo;
+  $("guardado").textContent = "";
+  $("papel").scrollTop = 0;
+  contarPalabras();
+  pintarLista();
+  pintarClips();
+  if (clips.length) elegir(clips[0]);
 }
 
-function empezarEscritura() {
-  borrado = null;
-  base = $("texto").value;
-  base += separador(base);
-  firmes = [];
-  $("base").textContent = base;
-  $("firme").textContent = $("provisional").textContent = "";
+async function abrir(f) {
+  if (f.id === ficha?.id) return;
+  if (!libre()) return avisar("Para el dictado o espera a que termine la transcripción antes de cambiar.");
+  await guardarYa();
+  const d = await almacen.leer(f.id);
+  ficha = f;
+  mostrar(d?.contenido, d?.clips || []);
+  if (matchMedia("(max-width: 860px)").matches) verLista(false);
 }
 
-function pintar(eventos) {
-  const vivo = $("vivo");
-  const alFinal = vivo.scrollTop + vivo.clientHeight >= vivo.scrollHeight - 60;
-  for (const e of eventos) {
-    if (e.type === "commit") firmes.push(...e.words);
-    else if (e.type === "replace") firmes = e.words;
-    if (e.type === "commit" || e.type === "replace") {
-      $("firme").textContent = unirPalabras(firmes);
-      $("provisional").textContent = "";
-      guardar(base + $("firme").textContent);
-    } else if (e.type === "partial") {
-      const t = unirPalabras([...e.open, ...e.tail]);
-      $("provisional").textContent = (t && firmes.length ? " " : "") + t;
-    }
+async function eliminar(f) {
+  if (f.id === ficha.id && !libre()) return avisar("Espera a que termine la transcripción.");
+  if (!await confirmar("Eliminar transcripción", `Se borrarán el texto y las grabaciones de «${f.titulo || "Sin título"}». No se puede deshacer.`, "Eliminar")) return;
+  const d = await almacen.leer(f.id);
+  fichas = fichas.filter(x => x.id !== f.id);
+  if (f.id === ficha.id) { clearTimeout(temporizador); sinGuardar = false; }
+  await almacen.borrar(f.id, (d?.clips || []).map(c => c.id));
+  if (f.id === ficha.id) nueva(); else pintarLista();
+}
+
+const sinTildes = t => t.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+
+function pintarLista() {
+  const busca = sinTildes($("filtro").value.trim());
+  const visibles = fichas.filter(f => !busca || sinTildes(f.titulo + " " + f.extracto).includes(busca)).sort((a, b) => b.cambiado - a.cambiado);
+  const hoy = new Date().setHours(0, 0, 0, 0), dia = 864e5;
+  const grupo = t => t >= hoy ? "Hoy" : t >= hoy - dia ? "Ayer" : t >= hoy - 7 * dia ? "Esta semana" : "Antes";
+  const lista = $("lista"), alto = lista.scrollTop;
+  lista.replaceChildren();
+  let g = "";
+  for (const f of visibles) {
+    if (grupo(f.cambiado) !== g) lista.append(Object.assign(document.createElement("h2"), { textContent: g = grupo(f.cambiado) }));
+    const fila = document.createElement("div");
+    fila.className = "ficha" + (f.id === ficha?.id ? " actual" : "");
+    const b = document.createElement("button"), t = new Date(f.cambiado);
+    const cuando = f.cambiado >= hoy ? t.toLocaleTimeString("es", { hour: "2-digit", minute: "2-digit" }) : t.toLocaleDateString("es", { day: "numeric", month: "short", year: t.getFullYear() === new Date().getFullYear() ? undefined : "numeric" });
+    b.append(Object.assign(document.createElement("span"), { textContent: f.titulo || "Sin título" }),
+      Object.assign(document.createElement("small"), { textContent: cuando + (f.segundos >= 1 ? `  ·  ${reloj(f.segundos)} de audio` : "") }));
+    b.onclick = () => abrir(f);
+    if (f.id === ficha?.id) b.setAttribute("aria-current", "true");
+    const x = Object.assign(document.createElement("button"), { className: "icono", innerHTML: icono("trash-2"), title: "Eliminar" });
+    x.setAttribute("aria-label", "Eliminar " + (f.titulo || "Sin título"));
+    x.onclick = () => eliminar(f);
+    fila.append(b, x);
+    lista.append(fila);
   }
-  if (alFinal) vivo.scrollTop = vivo.scrollHeight;
+  if (!visibles.length) lista.append(Object.assign(document.createElement("p"), { textContent: busca ? "No hay ninguna que lo contenga." : "Aquí aparecerán tus transcripciones." }));
+  lista.scrollTop = alto;
 }
 
-// Pasa lo escrito a la caja editable.
-function acabarEscritura() {
-  const nuevo = unirPalabras(firmes);
-  const texto = $("texto");
-  texto.value = nuevo ? base + nuevo : base.trimEnd();
-  guardar(texto.value);
-  cambiar("listo");
-  texto.scrollTop = texto.scrollHeight;
-  return nuevo !== "";
+$("nueva").onclick = async () => {
+  if (!libre()) return avisar("Para el dictado o espera a que termine la transcripción antes de empezar otra.");
+  await guardarYa();
+  nueva();
+  ed.editor.commands.focus();
+};
+$("filtro").oninput = pintarLista;
+$("titulo").oninput = () => { ficha.titulo = $("titulo").value.trim(); ficha.tituloPropio = ficha.titulo !== ""; guardarPronto(); };
+$("titulo").onkeydown = e => { if (e.key === "Enter") ed.editor.commands.focus(); };
+
+function verLista(si) {
+  ajustes.lista = si;
+  guardarAjustes();
+  document.body.classList.toggle("sin-lista", !si);
+  $("mostrar").hidden = si;
 }
+$("ocultar").onclick = () => verLista(false);
+$("mostrar").onclick = () => verLista(true);
+
+// ---- Grabaciones ----
+
+const sonido = crearReproductor({
+  lienzo: $("onda"),
+  rotulo: $("rotulo"),
+  textoEn(t) {
+    const p = clip && palabraEn(clip.palabras, t), i = p ? clip.palabras.indexOf(p) : -1;
+    return i < 0 ? "" : unir(clip.palabras.slice(Math.max(0, i - 2), i + 4));
+  },
+  alAvanzar(t) {
+    $("tiempo").textContent = reloj(t);
+    const p = clip && palabraEn(clip.palabras, t);
+    const donde = ed.suena(p && (sonido.sonando || t > 0) ? `${clip.id}:${p.i}` : null);
+    if (sonido.sonando) acompanar(donde, false);
+  },
+  alCambiar() {
+    $("reproducir").innerHTML = icono(sonido.sonando ? "pause" : "play");
+    $("reproducir").setAttribute("aria-label", sonido.sonando ? "Pausar" : "Reproducir");
+  },
+});
+// construir.mjs busca los iconos por llamadas con el nombre escrito: icono("pause") icono("play")
+
+async function elegir(c) {
+  if (clip === c && grabaciones.has(c.id)) return;
+  clip = c;
+  if (!grabaciones.has(c.id)) {
+    try { grabaciones.set(c.id, Grabacion.deTrozos(await almacen.leerAudio(c.id) || [])); }
+    catch (e) { return avisar(`No puedo leer el audio de «${c.nombre}» (${e?.name || e}).`, true); }
+    if (clip !== c) return;
+    c.segundos = grabaciones.get(c.id).segundos;
+  }
+  sonido.poner(grabaciones.get(c.id), false);
+  ed.suena(null);
+  $("tiempo").textContent = "0:00";
+  pintarClips();
+}
+
+function pintarClips() {
+  const enVivo = estado === "dictando" || estado === "cerrando", ocupado = !libre();
+  $("clips").hidden = !clips.length;
+  $("sonido").hidden = !clip;
+  $("total").textContent = reloj(clip?.segundos || 0);
+  $("pestanas").replaceChildren(...clips.map(c => {
+    const b = document.createElement("button");
+    b.role = "tab";
+    b.setAttribute("aria-selected", c === clip);
+    b.innerHTML = c.archivo ? icono("file-audio") : icono("mic");
+    b.append(Object.assign(document.createElement("span"), { textContent: c.nombre }));
+    if (!(enVivo && c === clip)) b.append(Object.assign(document.createElement("small"), { textContent: reloj(c.segundos) }));
+    b.disabled = ocupado && c !== clip;
+    b.title = c.nombre;
+    b.onclick = () => elegir(c);
+    return b;
+  }));
+  $("acciones").hidden = ocupado || !clip;
+  $("vuelta").classList.toggle("hecha", !!clip?.vuelta);
+  $("vuelta").disabled = estado !== "listo";
+  $("vuelta").innerHTML = clip?.vuelta ? icono("check") + "<span>Repetir segunda vuelta</span>" : icono("sparkles") + "<span>Segunda vuelta</span>";
+}
+
+function crearClip(datos) {
+  const c = { id: nuevoId(), creado: Date.now(), idioma: ajustes.idioma, segundos: 0, vuelta: false, siguiente: 0, palabras: [], viejas: [], ...datos };
+  clips.push(c);
+  clip = c;
+  return c;
+}
+
+const guardarTrozo = c => (n, trozo) => almacen.guardarAudio(c.id, n, trozo).catch(falloAlGuardar);
+
+$("reproducir").onclick = () => sonido.alternar();
+$("atras").onclick = () => sonido.saltar(sonido.tiempo - 3);
+$("adelante").onclick = () => sonido.saltar(sonido.tiempo + 3);
+$("velocidad").onchange = () => { ajustes.velocidad = +$("velocidad").value; sonido.velocidad(ajustes.velocidad); guardarAjustes(); };
+
+$("borrar-clip").onclick = async () => {
+  const c = clip;
+  if (!await confirmar("Eliminar grabación", `Se borrará el audio de «${c.nombre}». El texto se queda como está. No se puede deshacer.`, "Eliminar")) return;
+  clips = clips.filter(k => k !== c);
+  grabaciones.delete(c.id);
+  clip = null;
+  sonido.poner(null);
+  ed.suena(null);
+  pintarClips();
+  sinGuardar = true;
+  await guardarYa();
+  await almacen.borrarAudio(c.id).catch(falloAlGuardar);
+  if (clips.length) elegir(clips.at(-1));
+};
 
 // ---- Motor ----
 
-let motor, alAcabarArchivo;
+let motor;
+let tarea = null;  // lo que se está transcribiendo: {clip, vuelta: ¿es la segunda vuelta?, palabras, acabar}
 
 function arrancar() {
-  const url = URL.createObjectURL(new Blob([$("src-motor").textContent], { type: "text/javascript" }));
-  motor = new Worker(url);
+  motor = hiloDe("src-motor");
   motor.onmessage = ({ data: m }) => {
-    if (m.tipo === "listo") { cambiar("listo"); avisar("Listo. Todo se hace en este ordenador, sin conexión."); }
-    else if (m.tipo === "eventos") pintar(m.ev);
-    else if (m.tipo === "parado") avisar(acabarEscritura() ? "Ya puedes corregir el texto." : "No he oído ninguna palabra. Acércate al micrófono y prueba otra vez.");
+    if (m.tipo === "listo") cambiar("listo");
+    else if (m.tipo === "eventos") for (const e of m.ev) alOir(e);
+    else if (m.tipo === "parado") dictadoTerminado();
     else if (m.tipo === "avance") $("avance").value = m.hecho;
-    else if (m.tipo === "archivohecho") alAcabarArchivo(m);
+    else if (m.tipo === "archivohecho") tarea.acabar(m);
     else if (m.tipo === "error") falloDelMotor(m.texto);
   };
   motor.onerror = e => falloDelMotor(e.message || "no se pudo iniciar");
   motor.postMessage({
-    tipo: "iniciar", idioma: IDIOMA,
+    tipo: "iniciar",
     motores: [recurso("motor-relaxed.wasm"), recurso("motor.wasm")],
     modelo: recurso("modelo.tzf"), vad: recurso("silero_vad.onnx"), parrafos: recurso("tinypar.tpar"),
   });
 }
 
 function falloDelMotor(motivo) {
-  soltarMicro();
-  if (!$("vivo").hidden) acabarEscritura();
+  micro?.cerrar();
+  micro = null;
+  if (clip) grabaciones.get(clip.id)?.volcar();
+  ed.acabarVoz();
+  sinGuardar = true;
+  guardarYa();
+  tarea = null;
   cambiar("roto");
-  avisar(`El reconocimiento de voz ha fallado (${motivo}). Tu texto está guardado: recarga la página para seguir.`, true);
+  $("estado").textContent = "Recarga la página para volver a dictar.";
+  avisar(`El reconocimiento de voz ha fallado (${motivo}). Tu texto y tu audio están guardados.`, true);
 }
+
+function alOir(e) {
+  if (e.type === "partial") {
+    ed.provisional(unir(convertir([...e.open, ...e.tail])));
+    acompanar(ed.dondeEscribe(), true);
+  } else if (e.type === "commit") {
+    const palabras = convertir(e.words);
+    if (tarea?.vuelta) return void tarea.palabras.push(...palabras);
+    for (const p of palabras) p.i = clip.siguiente++;
+    clip.palabras.push(...palabras);
+    ed.insertar(clip.id, palabras);
+    acompanar(ed.dondeEscribe(), true);
+  } else if (e.type === "replace") {
+    ed.combinar(clip, convertir(e.words));  // las mismas palabras, ya repartidas en párrafos
+  }
+}
+
+// Transcribe entera una grabación. vuelta: compara con el texto que ya hay, en vez de escribirlo.
+async function transcribir(c, vuelta, rotulo) {
+  tarea = { clip: c, vuelta, palabras: [] };
+  $("avance").value = 0;
+  $("tarea-texto").textContent = rotulo;
+  if (!vuelta) ed.empezarVoz(true);
+  cambiar("transcribiendo");
+  const x = grabaciones.get(c.id).aFloat();
+  const { cancelado } = await new Promise(r => {
+    tarea.acabar = r;
+    motor.postMessage({ tipo: "archivo", x, ...paraElMotor() }, [x.buffer]);
+  });
+  const { palabras } = tarea;
+  tarea = null;
+  let cambios = null;
+  if (!vuelta) ed.acabarVoz();
+  else if (!cancelado) cambios = ed.combinar(c, palabras);
+  if (!cancelado) { c.vuelta = true; c.idioma = ajustes.idioma; }
+  cambiar("listo");
+  sonido.dibujar();
+  guardarPronto();
+  return { cancelado, cambios };
+}
+
+async function segundaVuelta(automatica) {
+  const c = clip;
+  const { cancelado, cambios } = await transcribir(c, true, automatica ? "Segunda vuelta" : `Segunda vuelta de ${c.nombre}`);
+  if (cancelado) return;
+  const { hechos, omitidos } = cambios;
+  const saltados = omitidos ? ` He dejado ${omitidos === 1 ? "un sitio" : omitidos + " sitios"} como estaba${omitidos === 1 ? "" : "n"} porque lo${omitidos === 1 ? "" : "s"} habías cambiado tú.` : "";
+  avisar(hechos ? `Segunda vuelta terminada: ${hechos} ${hechos === 1 ? "corrección" : "correcciones"} en el texto.${saltados}` : `Segunda vuelta terminada: no ha encontrado nada que corregir.${saltados}`);
+}
+$("vuelta").onclick = () => segundaVuelta(false);
+$("cancelar").onclick = () => motor.postMessage({ tipo: "cancelar" });
 
 // ---- Dictado ----
 
-function soltarMicro() { micro?.cerrar(); micro = null; }
+let micro = null, enPausa = false;
 
 const FALLOS_MICRO = {
   NotAllowedError: "El navegador no tiene permiso para usar el micrófono. Permítelo en el icono junto a la dirección. Si ya lo está, mira en Windows: Configuración > Privacidad y seguridad > Micrófono.",
@@ -152,158 +466,299 @@ const FALLOS_MICRO = {
 
 async function dictar() {
   if (estado === "dictando") return parar();
+  if (estado === "transcribiendo" && tarea?.vuelta) {  // la segunda vuelta puede esperar; el dictado no
+    const acabada = new Promise(r => { const { acabar } = tarea; tarea.acabar = m => { acabar(m); setTimeout(r); }; });
+    motor.postMessage({ tipo: "cancelar" });
+    await acabada;
+  }
   if (estado !== "listo") return;
+  sonido.parar();
   cambiar("abriendo");
-  avisar("Abriendo el micrófono… Si el navegador pide permiso, acéptalo.");
-  let pico = 0, oidos = 0, tratado = false;
-  const recibir = x => {
-    if (estado !== "dictando") return;
-    const p = x.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
-    dibujarNivel(p);
-    pico = Math.max(pico, p);
-    segundos += x.length / 16000;
-    oidos += x.length / 16000;
+  $("estado").textContent = "Abriendo el micrófono… Si el navegador pide permiso, acéptalo.";
+  let c, g, pico = 0, oidos = 0, tratado = false, avisado = false;
+  const alRecibir = x => {
+    if (estado !== "dictando" || enPausa) return;
+    g.anadir(x);
+    pico = Math.max(pico, g.picos.at(-1));
+    c.segundos = g.segundos;
+    oidos += x.length / HZ;
+    $("tiempo").textContent = reloj(c.segundos);
+    sonido.dibujar();
     // Dos segundos de silencio absoluto: hay equipos que solo dan sonido con el tratamiento de voz del navegador.
     if (oidos >= 2 && pico < 0.001) {
       if (!tratado) { tratado = true; oidos = 0; reabrir(); }
-      else avisar(`No llega sonido de «${micro.nombre || "el micrófono"}». Mira si está silenciado o si es el micrófono correcto.`, true);
-    } else avisar(`Escuchando  ${reloj(segundos)}`);
+      else if (!avisado) { avisado = true; avisar(`No llega sonido de «${micro?.nombre || "el micrófono"}». Mira si está silenciado, o elige otro en Ajustes.`, true); }
+    }
     motor.postMessage({ tipo: "audio", x }, [x.buffer]);
   };
-  const cortado = () => { if (estado === "dictando") parar(); };
+  const alCortarse = () => { if (estado === "dictando") { parar(); avisar("El micrófono se ha desconectado. Lo grabado está guardado.", true); } };
+  const pedir = () => abrirMicrofono({ alRecibir, alCortarse, aparato: ajustes.micro, tratado });
   const reabrir = async () => {
-    soltarMicro();
+    micro?.cerrar();
+    micro = null;
     try {
-      const m = await abrirMicrofono(recibir, cortado, true);
+      const m = await pedir();
       if (estado === "dictando") micro = m; else m.cerrar();
-    } catch (e) { if (estado === "dictando") { parar(); } }
+    } catch { if (estado === "dictando") parar(); }
   };
-  try {
-    micro = await abrirMicrofono(recibir, cortado);
-  } catch (e) {
+  try { micro = await pedir(); }
+  catch (e) {
     cambiar("listo");
     return avisar(FALLOS_MICRO[e.name] || `No puedo abrir el micrófono (${e.message || e.name}).`, true);
   }
-  segundos = 0;
-  nombre ||= "dictado " + fecha();
-  empezarEscritura();
-  niveles.fill(0);
-  motor.postMessage({ tipo: "empezar" });
+  const numero = 1 + Math.max(0, ...clips.map(k => +/^Dictado (\d+)$/.exec(k.nombre)?.[1] || 0));
+  c = crearClip({ nombre: `Dictado ${numero}` });
+  g = new Grabacion(guardarTrozo(c));
+  grabaciones.set(c.id, g);
+  enPausa = false;
+  ed.suena(null);
+  ed.empezarVoz(false);
+  motor.postMessage({ tipo: "empezar", ...paraElMotor() });
+  sonido.poner(g, true);
+  $("tiempo").textContent = "0:00";
   cambiar("dictando");
-  avisar("Escuchando  0:00");
+  guardarPronto();
 }
 
 function parar() {
-  soltarMicro();
+  micro?.cerrar();
+  micro = null;
+  grabaciones.get(clip.id).volcar();
+  pausar(false);
   cambiar("cerrando");
-  avisar("Terminando el texto…");
   motor.postMessage({ tipo: "parar" });
 }
 
-const reloj = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
-
-// Los últimos segundos de volumen, para ver de un vistazo que el micrófono oye.
-const niveles = new Float32Array(30);
-function dibujarNivel(p) {
-  niveles.copyWithin(0, 1);
-  niveles[niveles.length - 1] = p;
-  const c = $("nivel"), escala = devicePixelRatio || 1;
-  const an = c.width = c.clientWidth * escala, al = c.height = c.clientHeight * escala;
-  const g = c.getContext("2d"), paso = an / niveles.length;
-  g.fillStyle = getComputedStyle(c).color;
-  niveles.forEach((v, i) => {
-    const db = Math.max(0, 1 + 20 * Math.log10(v + 1e-6) / 55), h = Math.max(2 * escala, db * al);
-    g.fillRect(i * paso, (al - h) / 2, paso * 0.55, h);
-  });
+function pausar(si) {
+  enPausa = si;
+  $("pausar").innerHTML = si ? icono("mic") + "<span>Seguir</span>" : icono("pause") + "<span>Pausar</span>";
 }
+$("pausar").onclick = () => pausar(!enPausa);
+
+function dictadoTerminado() {
+  ed.acabarVoz();
+  sonido.poner(grabaciones.get(clip.id));
+  $("tiempo").textContent = "0:00";
+  cambiar("listo");
+  guardarPronto();
+  if (!clip.palabras.length) avisar("No he oído ninguna palabra. Escucha la grabación para ver si el micrófono funciona.");
+  else if (ajustes.vuelta) segundaVuelta(true);
+}
+$("dictar").onclick = dictar;
 
 // ---- Archivos de audio ----
 
-async function transcribir(archivos) {
-  if (estado !== "listo") return;
+async function abrirArchivos(archivos) {
+  if (estado !== "listo") return avisar("Espera a que termine lo que está en marcha antes de abrir otro audio.");
+  sonido.parar();
   const fallos = [];
-  let hechos = 0, cancelado = false;
   for (const [i, a] of archivos.entries()) {
     const cual = archivos.length > 1 ? `${a.name} (${i + 1} de ${archivos.length})` : a.name;
     cambiar("abriendo");
-    avisar(`Leyendo ${cual}…`);
+    $("estado").textContent = `Leyendo ${cual}…`;
     let x;
     try { x = await leerArchivo(a); } catch { fallos.push(a.name); continue; }
-    if (!$("texto").value.trim()) nombre = a.name.replace(/\.[^.]+$/, "");
-    empezarEscritura();
-    $("avance").value = 0;
-    cambiar("transcribiendo");
-    avisar(`Transcribiendo ${cual}, ${reloj(x.length / 16000)}`);
-    const fin = await new Promise(r => { alAcabarArchivo = r; motor.postMessage({ tipo: "archivo", x }, [x.buffer]); });
-    if (acabarEscritura()) hechos++;
-    if (fin.cancelado) { cancelado = true; break; }
+    if (!ficha.titulo && ed.vacio()) { ficha.titulo = $("titulo").value = a.name.replace(/\.[^.]+$/, ""); ficha.tituloPropio = true; }
+    const c = crearClip({ nombre: a.name, archivo: true, segundos: x.length / HZ });
+    const g = await Grabacion.deFloat(x, guardarTrozo(c));
+    grabaciones.set(c.id, g);
+    sonido.poner(g);
+    const { cancelado } = await transcribir(c, false, `Transcribiendo ${cual}`);
+    if (cancelado) { avisar("Transcripción cancelada. Queda lo que ya estaba escrito."); break; }
+    if (!c.palabras.length) avisar(`No he encontrado voz en ${a.name}.`);
   }
   cambiar("listo");
   if (fallos.length) avisar(`No puedo leer ${fallos.join(", ")}. Admito MP3, WAV, M4A, AAC, OGG, OPUS, FLAC, WebM y MP4.`, true);
-  else if (cancelado) avisar("Cancelado. He dejado lo que ya estaba transcrito.");
-  else avisar(hechos ? "Transcripción terminada. Ya puedes corregir el texto." : "No he encontrado voz en el audio.");
 }
+$("abrir").onclick = () => $("archivo").click();
+$("archivo").onchange = () => { const l = [...$("archivo").files]; $("archivo").value = ""; if (l.length) abrirArchivos(l); };
 
-// ---- Copiar, borrar y descargar ----
+const conArchivos = e => e.dataTransfer?.types.includes("Files");
+addEventListener("dragover", e => { if (conArchivos(e)) { e.preventDefault(); $("soltar").hidden = estado !== "listo"; } }, true);
+addEventListener("dragleave", e => { if (!e.relatedTarget) $("soltar").hidden = true; });
+addEventListener("drop", e => {
+  if (!conArchivos(e)) return;
+  e.preventDefault();
+  e.stopPropagation();
+  $("soltar").hidden = true;
+  abrirArchivos([...e.dataTransfer.files]);
+}, true);
 
-async function copiar() {
-  const t = $("texto");
-  try { await navigator.clipboard.writeText(t.value); }
-  catch { t.select(); document.execCommand("copy"); }
-  $("copiar").textContent = "Copiado";
-  setTimeout(() => $("copiar").textContent = "Copiar", 1500);
-}
+// ---- Copiar y exportar ----
 
-function borrar() {
-  const t = $("texto");
-  if (borrado !== null) { t.value = borrado; borrado = null; }
-  else { borrado = t.value; t.value = ""; nombre = ""; }
-  guardar(t.value);
-  botonesDeTexto();
-}
+$("copiar").onclick = async () => {
+  const html = ed.editor.getHTML().replace(/<span data-p="[^"]*">|<\/span>/g, ""), texto = ed.texto();
+  try {
+    await navigator.clipboard.write([new ClipboardItem({ "text/html": new Blob([html], { type: "text/html" }), "text/plain": new Blob([texto], { type: "text/plain" }) })]);
+    $("copiar").innerHTML = icono("check") + "<span>Copiado</span>";
+    setTimeout(() => { $("copiar").innerHTML = icono("copy") + "<span>Copiar</span>"; }, 1600);
+  } catch { avisar("El navegador no me deja copiar. Selecciona el texto y pulsa Ctrl+C.", true); }
+};
 
-function fecha() {
-  const d = new Date(), dos = n => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${dos(d.getMonth() + 1)}-${dos(d.getDate())} ${dos(d.getHours())}.${dos(d.getMinutes())}`;
-}
+const paraArchivo = t => (t || "Transcripción").replace(/[\\/:*?"<>|\u0000-\u001f…]+/g, " ").replace(/\s+/g, " ").replace(/[. ]+$/, "").trim().slice(0, 100) || "Transcripción";
 
-function descargar(formato) {
-  const texto = $("texto").value;
-  const titulo = nombre || "dictado " + fecha();
-  const hacer = { txt: aTxt, pdf: t => aPdf(t, titulo), docx: aDocx, odt: aOdt }[formato];
+function descargar(blob, nombre) {
   const a = document.createElement("a");
-  a.href = URL.createObjectURL(hacer(texto));
-  a.download = `${titulo}.${formato}`;
+  a.href = URL.createObjectURL(blob);
+  a.download = nombre;
   a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
-  const fuera = formato === "pdf" ? fueraDelPdf(texto) : [];
-  if (fuera.length) avisar(`El PDF no puede escribir estos caracteres y ha puesto «?»: ${fuera.join(" ")}  En Word y ODT salen bien.`, true);
-  else avisar(`Descargado: ${a.download}`);
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
 }
 
-// ---- Botones y teclas ----
+function exportar(formato) {
+  const doc = ed.json(), nombre = paraArchivo(ficha.titulo);
+  if (formato === "srt") {
+    if (!clip?.palabras.length) return avisar("Los subtítulos necesitan una grabación o un archivo de audio transcrito.");
+    return descargar(aSrt(ed.porBloques(), id => palabraDe(clip, id)), nombre + ".srt");
+  }
+  descargar({ txt: aTxt, docx: aDocx, odt: aOdt, pdf: d => aPdf(d, nombre) }[formato](doc), `${nombre}.${formato}`);
+  const fuera = formato === "pdf" ? fueraDelPdf(ed.texto()) : [];
+  if (fuera.length) avisar(`El PDF no puede escribir estos caracteres y ha puesto «?»: ${fuera.join(" ")}  En Word y ODT salen bien.`, true);
+}
+todos("[data-exportar]").forEach(b => { b.onclick = () => exportar(b.dataset.exportar); });
 
-$("dictar").onclick = dictar;
-$("abrir").onclick = () => estado === "transcribiendo" ? motor.postMessage({ tipo: "cancelar" }) : $("archivo").click();
-$("archivo").onchange = () => { const l = [...$("archivo").files]; $("archivo").value = ""; if (l.length) transcribir(l); };
-$("copiar").onclick = copiar;
-$("borrar").onclick = borrar;
-document.querySelectorAll("[data-formato]").forEach(b => b.onclick = () => descargar(b.dataset.formato));
-$("licencias").onclick = () => $("dlg-licencias").showModal();
-$("texto").oninput = () => { borrado = null; guardar($("texto").value); botonesDeTexto(); };
+function bajarAudio(formato) {
+  const c = clip, g = grabaciones.get(c.id);
+  const nombre = c.archivo ? paraArchivo(c.nombre.replace(/\.[^.]+$/, "")) : paraArchivo(`${ficha.titulo || "Transcripción"} - ${c.nombre}`);
+  if (formato === "wav") return descargar(g.wav(), nombre + ".wav");
+  const hilo = hiloDe("src-mp3");
+  $("bajar-audio").disabled = true;
+  hilo.onmessage = ({ data: m }) => {
+    if (!m.mp3) return void ($("estado").textContent = `Creando el MP3… ${Math.round(100 * m.avance)} %`);
+    descargar(m.mp3, nombre + ".mp3");
+    acabar();
+  };
+  hilo.onerror = () => { acabar(); avisar("No he podido crear el MP3. Prueba con WAV.", true); };
+  const acabar = () => { hilo.terminate(); $("bajar-audio").disabled = false; $("estado").textContent = ""; };
+  hilo.postMessage({ trozos: g.trozos, hz: HZ });
+}
+todos("[data-audio]").forEach(b => { b.onclick = () => bajarAudio(b.dataset.audio); });
+
+// ---- Menús ----
+
+function cerrarMenus() {
+  todos(".menu:not([hidden])").forEach(m => { m.hidden = true; m.previousElementSibling.setAttribute("aria-expanded", "false"); });
+}
+todos(".desplegable > button").forEach(b => {
+  b.onclick = e => {
+    const m = b.nextElementSibling, abrirlo = m.hidden;
+    cerrarMenus();
+    m.hidden = !abrirlo;
+    b.setAttribute("aria-expanded", abrirlo);
+    if (abrirlo) m.querySelector("button").focus({ focusVisible: e.detail === 0 });
+    e.stopPropagation();
+  };
+  b.nextElementSibling.onkeydown = e => {
+    const l = [...b.nextElementSibling.querySelectorAll("button")], i = l.indexOf(document.activeElement);
+    const d = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+    if (d) { e.preventDefault(); l[(i + d + l.length) % l.length].focus(); }
+  };
+});
+addEventListener("click", cerrarMenus);
+
+// ---- Buscar y reemplazar ----
+
+function pintarCuenta() {
+  const { total, actual } = ed.contar();
+  $("cuenta").textContent = !$("buscar").value ? "" : !total ? "Nada" : actual ? `${actual} de ${total}` : `${total}`;
+  $("reemplazar").disabled = $("reemplazar-todo").disabled = $("siguiente").disabled = $("anterior").disabled = !total;
+}
+const buscar = () => { ed.buscar($("buscar").value, $("cambio").value); pintarCuenta(); };
+function abrirBuscador() {
+  const { from, to } = ed.editor.state.selection, elegido = ed.editor.state.doc.textBetween(from, to, " ");
+  $("buscador").hidden = false;
+  if (elegido && elegido.length < 80) $("buscar").value = elegido;
+  buscar();
+  $("buscar").select();
+}
+function cerrarBuscador() {
+  $("buscador").hidden = true;
+  ed.buscar("");
+  ed.editor.commands.focus();
+}
+const irA = f => { f(); acompanar(ed.editor.view.coordsAtPos(ed.editor.state.selection.from)); pintarCuenta(); };
+$("abrir-buscar").onclick = () => $("buscador").hidden ? abrirBuscador() : cerrarBuscador();
+$("cerrar-buscar").onclick = cerrarBuscador;
+$("buscar").oninput = $("cambio").oninput = buscar;
+$("buscador").onsubmit = e => { e.preventDefault(); irA(ed.siguiente); };
+$("anterior").onclick = () => irA(ed.anterior);
+$("reemplazar").onclick = () => irA(ed.reemplazar);
+$("reemplazar-todo").onclick = () => {
+  const { total } = ed.contar();
+  ed.reemplazarTodo();
+  pintarCuenta();
+  avisar(total === 1 ? "Un cambio hecho." : `${total} cambios hechos.`);
+};
+$("buscador").onkeydown = e => {
+
+  if (e.key === "Enter" && e.shiftKey) { e.preventDefault(); irA(ed.anterior); }
+};
+
+// ---- Ventana de ajustes ----
+
+function aplicarTema() { document.documentElement.style.colorScheme = ajustes.tema || ""; sonido.dibujar(); }
+
+$("ajustes").onclick = async () => {
+  $("aj-idioma").value = ajustes.idioma;
+  $("aj-vocabulario").value = ajustes.vocabulario.join("\n");
+  $("aj-vuelta").checked = ajustes.vuelta;
+  $("aj-tema").value = ajustes.tema;
+  $("dlg-ajustes").showModal();
+  const aparatos = (await navigator.mediaDevices?.enumerateDevices().catch(() => []) || []).filter(d => d.kind === "audioinput" && d.label && !["default", "communications"].includes(d.deviceId));
+  $("aj-micro").replaceChildren($("aj-micro").options[0], ...aparatos.map(d => new Option(d.label, d.deviceId)));
+  $("aj-micro").value = aparatos.some(d => d.deviceId === ajustes.micro) ? ajustes.micro : "";
+};
+$("aj-idioma").onchange = () => { ajustes.idioma = $("aj-idioma").value; guardarAjustes(); };
+$("aj-micro").onchange = () => { ajustes.micro = $("aj-micro").value; guardarAjustes(); };
+$("aj-vuelta").onchange = () => { ajustes.vuelta = $("aj-vuelta").checked; guardarAjustes(); };
+$("aj-tema").onchange = () => { ajustes.tema = $("aj-tema").value; guardarAjustes(); aplicarTema(); };
+$("aj-vocabulario").oninput = () => {
+  ajustes.vocabulario = $("aj-vocabulario").value.split(/[\n,;]/).map(t => t.trim()).filter(Boolean).slice(0, 32);
+  guardarAjustes();
+};
+
+// ---- Teclado y cierre ----
 
 addEventListener("keydown", e => {
-  if (e.ctrlKey && e.code === "Space" && !e.repeat) { e.preventDefault(); dictar(); }
-});
-addEventListener("dragover", e => { e.preventDefault(); document.body.classList.toggle("soltar", estado === "listo"); });
-addEventListener("dragleave", e => { if (!e.relatedTarget) document.body.classList.remove("soltar"); });
-addEventListener("drop", e => {
+  if (e.key === "Escape") { cerrarMenus(); if (!$("buscador").hidden && !document.querySelector("dialog[open]")) cerrarBuscador(); }
+  if (document.querySelector("dialog[open]")) return;
+  const hacer = e.ctrlKey && e.code === "Space" ? dictar
+    : e.ctrlKey && e.key.toLowerCase() === "f" ? abrirBuscador
+    : e.ctrlKey && e.key.toLowerCase() === "s" ? guardarYa
+    : { F7: $("atras").onclick, F8: $("reproducir").onclick, F9: $("adelante").onclick }[e.key];
+  if (!hacer) return;
   e.preventDefault();
-  document.body.classList.remove("soltar");
-  if (e.dataTransfer.files.length) transcribir([...e.dataTransfer.files]);
-});
-addEventListener("beforeunload", e => { if (!$("vivo").hidden) e.preventDefault(); });
+  if (!e.repeat || e.key === "F7" || e.key === "F9") hacer();
+}, true);
+addEventListener("visibilitychange", () => { if (document.hidden) guardarYa(); });
+addEventListener("beforeunload", e => { guardarYa(); if (!libre()) e.preventDefault(); });
 
-try { $("texto").value = localStorage.getItem(CLAVE) || ""; } catch { /* sin almacenamiento */ }
+// ---- Arranque ----
+
+// El texto que quedó guardado con la primera versión, que solo tenía uno.
+async function traerTextoAntiguo() {
+  const antiguo = localStorage.getItem("dictado.texto");
+  if (!antiguo?.trim() || fichas.length) return;
+  ed.editor.commands.setContent(antiguo.trim().split(/\n{2,}/).map(p => ({ type: "paragraph", content: [{ type: "text", text: p.replace(/\n/g, " ") }] })));
+  sinGuardar = true;
+  await guardarYa();
+  if (!sinAlmacen) localStorage.removeItem("dictado.texto");
+}
+
+async function iniciar() {
+  aplicarTema();
+  verLista(ajustes.lista);
+  $("velocidad").value = ajustes.velocidad;
+  sonido.velocidad(ajustes.velocidad);
+  try { await almacen.abrir(); fichas = await almacen.listar(); } catch (e) { falloAlGuardar(e); }
+  if (fichas.length) {
+    const [ultima] = fichas, d = await almacen.leer(ultima.id);
+    ficha = ultima;
+    mostrar(d?.contenido, d?.clips || []);
+  } else nueva();
+  await traerTextoAntiguo().catch(() => {});
+  cambiar(estado);
+}
+iniciar();
 // Los modelos van detrás de este código en el HTML: se espera a tenerlos, con la página ya pintada.
 addEventListener("DOMContentLoaded", () => requestAnimationFrame(() => setTimeout(arrancar)));

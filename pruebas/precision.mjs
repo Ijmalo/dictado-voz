@@ -21,7 +21,7 @@ alRecibir = m => {
   }
 };
 const enviar = d => g.onmessage({ data: d });
-await enviar({ tipo: "iniciar", motores: [rec(motor + ".wasm")], modelo: rec("modelo.tzf"), vad: rec("silero_vad.onnx"), parrafos: rec("tinypar.tpar"), idioma: "es" });
+await enviar({ tipo: "iniciar", motores: [rec(motor + ".wasm")], modelo: rec("modelo.tzf"), vad: rec("silero_vad.onnx"), parrafos: rec("tinypar.tpar") });
 console.log("carga", listo.ms.toFixed(0), "ms; idiomas", listo.idiomas.join(" "));
 const norm = s => s.toLowerCase().normalize("NFC").replace(/[^\p{L}\p{N}]+/gu, " ").trim().split(" ");
 function dist(a, b) { let f = b.map((_, i) => i + 1); f.unshift(0); a.forEach((p, i) => { let d = f[0]; f[0] = i + 1; b.forEach((q, j) => { const t = f[j + 1]; f[j + 1] = Math.min(t + 1, f[j] + 1, d + (p !== q)); d = t; }); }); return f[b.length]; }
@@ -31,7 +31,7 @@ for (const f of filas) {
   const b = readFileSync(`${dir}/audio/dev/${f[1]}`), i = b.indexOf("data") + 8;
   const pcm = new Float32Array(b.buffer.slice(b.byteOffset + i, b.byteOffset + i + ((b.length - i) & ~3)));
   palabras = [];
-  await enviar({ tipo: "empezar" });
+  await enviar({ tipo: "empezar", idioma: "es" });
   for (let o = 0; o < pcm.length; o += 640) { const t = performance.now(); await enviar({ tipo: "audio", x: pcm.slice(o, o + 640) }); const d = performance.now() - t; cpu += d; peor = Math.max(peor, d); }
   const t = performance.now(); await enviar({ tipo: "parar" }); cpu += performance.now() - t;
   const texto = palabras.map((w, k) => (k && !w.join ? " " : "") + w.text).join("");

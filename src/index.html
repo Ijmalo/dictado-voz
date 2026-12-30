@@ -4,59 +4,165 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <!-- La página no puede conectarse a ningún sitio: el audio y el texto no salen del ordenador. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob: data:; worker-src blob:; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob: data:; worker-src blob:; style-src 'unsafe-inline'; font-src data:; img-src data:; media-src blob:; base-uri 'none'; form-action 'none'">
 <title>Dictado</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230d5c63'/%3E%3Cpath d='M8 13v6M13 9v14M18 12v8M23 14v4' stroke='white' stroke-width='2.6' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23114a4c'/%3E%3Cpath d='M8 13v6M13 9v14M18 12v8M23 14v4' stroke='white' stroke-width='2.6' stroke-linecap='round'/%3E%3C/svg%3E">
 <style>/*{estilos.css}*/</style>
 </head>
 <body>
-<header>
-  <h1>Dictado</h1>
-  <div class="grupo">
-    <button id="copiar" disabled>Copiar</button>
-    <button id="borrar" disabled>Borrar</button>
+/*{iconos}*/
+
+<aside id="lateral">
+  <div class="marca">
+    <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M5 13v6M11 8v16M17 11v10M23 6v20M29 14v4"/></svg>
+    <b>Dictado</b>
+    <button class="icono" id="ocultar" title="Ocultar la lista" aria-label="Ocultar la lista">{{panel-left}}</button>
   </div>
-  <div class="grupo" role="group" aria-labelledby="rotulo">
-    <span id="rotulo">Descargar en</span>
-    <button data-formato="txt" disabled>Texto</button>
-    <button data-formato="pdf" disabled>PDF</button>
-    <button data-formato="docx" disabled>Word</button>
-    <button data-formato="odt" disabled>ODT</button>
-  </div>
-</header>
+  <button id="nueva">{{plus}}Nueva transcripción</button>
+  <label class="filtro">{{search}}<input id="filtro" type="search" placeholder="Buscar transcripciones" aria-label="Buscar transcripciones"></label>
+  <nav id="lista" aria-label="Transcripciones"></nav>
+  <button id="ajustes" class="fila">{{settings}}Ajustes</button>
+</aside>
 
 <main>
-  <textarea id="texto" aria-label="Texto" spellcheck="true" placeholder="Pulsa Dictar y habla, o abre un archivo de audio. El texto aparece aquí y puedes corregirlo a mano."></textarea>
-  <div id="vivo" hidden><span id="base"></span><span id="firme"></span><span id="provisional"></span></div>
+  <header>
+    <button class="icono" id="mostrar" title="Mostrar la lista" aria-label="Mostrar la lista" hidden>{{panel-left}}</button>
+    <input id="titulo" placeholder="Sin título" aria-label="Título" maxlength="120" autocomplete="off">
+    <span id="guardado" role="status"></span>
+    <button id="copiar">{{copy}}<span>Copiar</span></button>
+    <div class="desplegable">
+      <button id="exportar" class="principal" aria-haspopup="menu" aria-expanded="false">{{download}}Exportar{{chevron-down}}</button>
+      <div class="menu derecha" role="menu" hidden>
+        <button role="menuitem" data-exportar="docx">{{file-text}}<span>Word<small>.docx</small></span></button>
+        <button role="menuitem" data-exportar="pdf">{{file-text}}<span>PDF<small>.pdf</small></span></button>
+        <button role="menuitem" data-exportar="odt">{{file-text}}<span>OpenDocument<small>.odt</small></span></button>
+        <button role="menuitem" data-exportar="txt">{{file-text}}<span>Texto plano<small>.txt</small></span></button>
+        <button role="menuitem" data-exportar="srt">{{captions}}<span>Subtítulos<small>.srt</small></span></button>
+      </div>
+    </div>
+  </header>
+
+  <div id="barra" role="toolbar" aria-label="Formato">
+    <button class="icono" data-orden="undo" title="Deshacer (Ctrl+Z)">{{undo-2}}</button>
+    <button class="icono" data-orden="redo" title="Rehacer (Ctrl+Y)">{{redo-2}}</button>
+    <i></i>
+    <select id="estilo" title="Estilo del párrafo" aria-label="Estilo del párrafo">
+      <option value="0">Texto normal</option><option value="1">Título 1</option><option value="2">Título 2</option><option value="3">Título 3</option>
+    </select>
+    <i></i>
+    <button class="icono" data-orden="bold" title="Negrita (Ctrl+B)">{{bold}}</button>
+    <button class="icono" data-orden="italic" title="Cursiva (Ctrl+I)">{{italic}}</button>
+    <button class="icono" data-orden="underline" title="Subrayado (Ctrl+U)">{{underline}}</button>
+    <button class="icono" data-orden="strike" title="Tachado">{{strikethrough}}</button>
+    <button class="icono" data-orden="highlight" title="Resaltar">{{highlighter}}</button>
+    <i></i>
+    <button class="icono" data-orden="bulletList" title="Lista con puntos">{{list}}</button>
+    <button class="icono" data-orden="orderedList" title="Lista numerada">{{list-ordered}}</button>
+    <button class="icono" data-orden="blockquote" title="Cita">{{text-quote}}</button>
+    <i></i>
+    <button class="icono" data-alinear="left" title="Alinear a la izquierda">{{align-left}}</button>
+    <button class="icono" data-alinear="center" title="Centrar">{{align-center}}</button>
+    <button class="icono" data-alinear="right" title="Alinear a la derecha">{{align-right}}</button>
+    <button class="icono" data-alinear="justify" title="Justificar">{{align-justify}}</button>
+    <i></i>
+    <button class="icono" data-orden="limpiar" title="Quitar el formato">{{remove-formatting}}</button>
+    <button class="icono" id="abrir-buscar" title="Buscar y reemplazar (Ctrl+F)">{{search}}</button>
+  </div>
+
+  <form id="buscador" hidden>
+    <input id="buscar" placeholder="Buscar en el texto" aria-label="Buscar en el texto" autocomplete="off">
+    <output id="cuenta"></output>
+    <button type="button" class="icono" id="anterior" title="Anterior (Mayús+Intro)">{{chevron-up}}</button>
+    <button type="submit" class="icono" id="siguiente" title="Siguiente (Intro)">{{chevron-down}}</button>
+    <input id="cambio" placeholder="Reemplazar por" aria-label="Reemplazar por" autocomplete="off">
+    <button type="button" id="reemplazar">Reemplazar</button>
+    <button type="button" id="reemplazar-todo">Todos</button>
+    <button type="button" class="icono" id="cerrar-buscar" title="Cerrar (Esc)">{{x}}</button>
+  </form>
+
+  <div id="papel"><div id="editor"></div></div>
+
+  <section id="panel" aria-label="Audio">
+    <div id="clips" hidden>
+      <div id="pestanas" role="tablist" aria-label="Grabaciones"></div>
+      <span id="tarea" hidden><progress id="avance" max="1" value="0"></progress><span id="tarea-texto"></span><button id="cancelar">Cancelar</button></span>
+      <div id="acciones">
+        <button id="vuelta" title="Vuelve a escuchar la grabación entera con más contexto y corrige el texto. Respeta lo que hayas cambiado a mano.">{{sparkles}}<span>Segunda vuelta</span></button>
+        <div class="desplegable">
+          <button id="bajar-audio" aria-haspopup="menu" aria-expanded="false">{{download}}Audio{{chevron-down}}</button>
+          <div class="menu arriba derecha" role="menu" hidden>
+            <button role="menuitem" data-audio="mp3">{{file-audio}}<span>MP3<small>ocupa poco</small></span></button>
+            <button role="menuitem" data-audio="wav">{{file-audio}}<span>WAV<small>sin comprimir</small></span></button>
+          </div>
+        </div>
+        <button class="icono" id="borrar-clip" title="Eliminar esta grabación" aria-label="Eliminar esta grabación">{{trash-2}}</button>
+      </div>
+    </div>
+    <div id="mandos">
+      <button id="dictar" disabled title="Ctrl + Espacio">{{mic}}<span>Dictar</span></button>
+      <button id="pausar" hidden>{{pause}}<span>Pausar</span></button>
+      <button id="abrir">{{folder-open}}<span>Abrir audio</span></button>
+      <input id="archivo" type="file" multiple hidden accept="audio/*,video/*,.mp3,.wav,.m4a,.aac,.ogg,.oga,.opus,.flac,.webm,.weba,.mp4,.mov">
+      <div id="sonido" hidden>
+        <button class="icono" id="atras" title="Retroceder 3 segundos (F7)" aria-label="Retroceder 3 segundos">{{rotate-ccw}}</button>
+        <button class="icono" id="reproducir" title="Reproducir o pausar (F8)" aria-label="Reproducir">{{play}}</button>
+        <button class="icono" id="adelante" title="Avanzar 3 segundos (F9)" aria-label="Avanzar 3 segundos">{{rotate-cw}}</button>
+        <time id="tiempo">0:00</time>
+        <canvas id="onda" tabindex="0" role="img" aria-label="Onda de la grabación. Pulsa para ir a ese momento"></canvas>
+        <div id="rotulo" hidden></div>
+        <time id="total">0:00</time>
+        <select id="velocidad" title="Velocidad" aria-label="Velocidad">
+          <option value="0.5">0,5×</option><option value="0.75">0,75×</option><option value="1" selected>1×</option><option value="1.25">1,25×</option><option value="1.5">1,5×</option><option value="2">2×</option>
+        </select>
+      </div>
+      <p id="estado" role="status">Cargando el modelo de voz…</p>
+      <span id="palabras"></span>
+    </div>
+  </section>
+  <div id="soltar" hidden>{{file-audio}}Suelta el audio para transcribirlo</div>
 </main>
 
-<footer>
-  <button id="dictar" disabled title="Ctrl + Espacio"><i></i><span>Dictar</span></button>
-  <button id="abrir" disabled>Abrir audio…</button>
-  <input id="archivo" type="file" multiple hidden accept="audio/*,video/*,.mp3,.wav,.m4a,.aac,.ogg,.oga,.opus,.flac,.webm,.weba,.mp4,.mov">
-  <div id="actividad">
-    <canvas id="nivel" hidden></canvas>
-    <progress id="avance" max="1" value="0" hidden aria-label="Avance de la transcripción"></progress>
-    <p id="estado" role="status">Cargando el modelo de voz…</p>
-  </div>
-  <button id="licencias" class="enlace">Licencias</button>
-</footer>
+<div id="avisos" role="alert"></div>
 
-<dialog id="dlg-licencias">
-  <h2>Licencias</h2>
-  <p>El reconocimiento de voz usa <b>tinyasr</b> y su modelo para español, inglés, italiano y portugués (github.com/dkaraush/tinyasr), con licencia Apache 2.0. El modelo se entrenó sobre todo con YODAS v3, de ESPnet (CC BY 3.0).</p>
-  <p>La detección de voz usa <b>Silero VAD</b> (github.com/snakers4/silero-vad), con licencia MIT.</p>
-  <details><summary>Texto de las licencias</summary><pre>/*{licencias}*/</pre></details>
-  <form method="dialog"><button>Cerrar</button></form>
+<dialog id="dlg-ajustes">
+  <form method="dialog">
+    <h2>Ajustes</h2>
+    <label class="campo">Idioma que hablas
+      <select id="aj-idioma"><option value="es">Español</option><option value="en">Inglés</option><option value="it">Italiano</option><option value="pt">Portugués</option></select>
+    </label>
+    <label class="campo">Micrófono
+      <select id="aj-micro"><option value="">El predeterminado de Windows</option></select>
+    </label>
+    <label class="campo">Vocabulario propio
+      <textarea id="aj-vocabulario" rows="4" placeholder="Un nombre o sigla por línea"></textarea>
+      <small>Nombres propios, siglas y términos poco comunes, hasta 32. El modelo tiende a preferirlos, aunque no siempre acierta. Para aplicarlos a un audio ya transcrito, pulsa Segunda vuelta.</small>
+    </label>
+    <label class="interruptor"><input type="checkbox" id="aj-vuelta"><span>Segunda vuelta automática<small>Al parar un dictado, repasa la grabación entera y corrige el texto.</small></span></label>
+    <label class="campo">Aspecto
+      <select id="aj-tema"><option value="">Como el sistema</option><option value="light">Claro</option><option value="dark">Oscuro</option></select>
+    </label>
+    <details><summary>Atajos de teclado</summary>
+      <dl><dt>Ctrl + Espacio</dt><dd>Dictar o parar</dd><dt>F7, F8, F9</dt><dd>Retroceder, reproducir, avanzar</dd><dt>Ctrl + F</dt><dd>Buscar y reemplazar</dd><dt>Clic en una palabra</dt><dd>Ir a ese momento del audio</dd></dl>
+    </details>
+    <details><summary>Licencias</summary>
+      <p>Reconocimiento de voz: <b>tinyasr</b> y su modelo para español, inglés, italiano y portugués (Apache 2.0), entrenado sobre todo con YODAS v3 de ESPnet (CC BY 3.0). Detección de voz: <b>Silero VAD</b> (MIT). Editor: <b>TipTap</b> y <b>ProseMirror</b> (MIT). MP3: <b>lamejs</b>, basado en LAME, lame.sourceforge.net (LGPL 3.0); el código de esta página y cómo reconstruirla con otra versión están en github.com/Ijmalo/dictado-voz. Comparación de textos: <b>jsdiff</b> (BSD). Iconos: <b>Lucide</b> (ISC). Letras: <b>Hanken Grotesk</b> y <b>Literata</b> (OFL 1.1).</p>
+      <pre>/*{licencias}*/</pre>
+    </details>
+    <div class="pie"><button class="principal">Hecho</button></div>
+  </form>
+</dialog>
+
+<dialog id="dlg-confirmar">
+  <form method="dialog">
+    <h2 id="conf-titulo"></h2>
+    <p id="conf-texto"></p>
+    <div class="pie"><button value="no">Cancelar</button><button value="si" class="peligro" id="conf-si"></button></div>
+  </form>
 </dialog>
 
 <script id="src-motor" type="text/plain">/*{motor.js}*/</script>
-<script>
-"use strict";
-/*{audio.js}*/
-/*{exportar.js}*/
-/*{app.js}*/
-</script>
+<script id="src-mp3" type="text/plain">/*{mp3}*/</script>
+<script>/*{app}*/</script>
 /*{recursos}*/
 </body>
 </html>

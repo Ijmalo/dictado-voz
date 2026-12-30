@@ -1,0 +1,23 @@
+{
+  "name": "dictado-voz",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "construir": "node construir.mjs"
+  },
+  "devDependencies": {
+    "@breezystack/lamejs": "^1.2.7",
+    "@fontsource-variable/hanken-grotesk": "^6.0.2",
+    "@fontsource-variable/literata": "^6.0.3",
+    "@tiptap/core": "^3.35.3",
+    "@tiptap/extension-highlight": "^3.35.3",
+    "@tiptap/extension-text-align": "^3.35.3",
+    "@tiptap/pm": "^3.35.3",
+    "@tiptap/starter-kit": "^3.35.3",
+    "diff": "^10.0.1",
+    "esbuild": "^0.28.2",
+    "lucide-static": "^1.97.0",
+    "prosemirror-search": "^1.1.2"
+  }
+}
