@@ -54,38 +54,55 @@ class Remuestreo extends AudioWorkletProcessor {
 }
 registerProcessor("remuestreo", Remuestreo);`;
 
+// Con data: y no con blob:, que Chrome rechaza aquí cuando la página se abre con doble clic (file://).
+const URL_PROCESADOR = "data:text/javascript," + encodeURIComponent(PROCESADOR);
+
+// Safari en iPhone y iPad baja el volumen o usa el auricular mientras cree que se está grabando: se le dice qué toca.
+export function sesionDeAudio(tipo) {
+  if (navigator.audioSession) navigator.audioSession.type = tipo;
+}
+
 // Abre el micrófono y llama a alRecibir(Float32Array) cada 40 ms. alCortarse(): lo han desenchufado o bloqueado.
-// Sin el tratamiento de voz del navegador, porque el modelo se entrenó con audio sin tratar.
-export async function abrirMicrofono({ alRecibir, alCortarse, aparato, tratado = false }) {
+// alInterrumpirse(sí o no): el sistema lo ha silenciado un rato (una llamada, otra aplicación, la pantalla apagada).
+// Sin el tratamiento de voz del navegador, porque el modelo se entrenó con audio sin tratar. Hay que llamarla desde una
+// pulsación: Safari no deja arrancar el audio después.
+export async function abrirMicrofono({ alRecibir, alCortarse, alInterrumpirse, aparato, tratado = false }) {
   if (!navigator.mediaDevices) throw new DOMException("", "NotSupportedError");
-  const flujo = await navigator.mediaDevices.getUserMedia({
-    audio: {
-      echoCancellation: tratado, noiseSuppression: tratado, autoGainControl: tratado,
-      ...(aparato && { deviceId: { ideal: aparato } }),
-    },
-  });
+  sesionDeAudio("play-and-record");
   const ctx = new AudioContext();
+  let flujo;
   try {
-    // Con data: y no con blob:, que Chrome rechaza aquí cuando la página se abre con doble clic (file://).
-    await ctx.audioWorklet.addModule("data:text/javascript," + encodeURIComponent(PROCESADOR));
+    flujo = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: tratado, noiseSuppression: tratado, autoGainControl: tratado,
+        ...(aparato && { deviceId: { ideal: aparato } }),
+      },
+    });
+    await ctx.audioWorklet.addModule(URL_PROCESADOR);
     const nodo = new AudioWorkletNode(ctx, "remuestreo", { numberOfOutputs: 0 });
     nodo.port.onmessage = ev => alRecibir(ev.data);
     ctx.createMediaStreamSource(flujo).connect(nodo);
-    if (ctx.state === "suspended") await ctx.resume();
+    if (ctx.state !== "running") await ctx.resume();
     const pista = flujo.getAudioTracks()[0];
     pista.onended = alCortarse;
+    pista.onmute = () => alInterrumpirse(true);
+    pista.onunmute = () => { ctx.resume(); alInterrumpirse(false); };
+    const alVolver = () => { if (!document.hidden && ctx.state !== "running") ctx.resume().catch(() => {}); };
+    document.addEventListener("visibilitychange", alVolver);
     return {
       nombre: pista.label,
       cerrar() {
-        nodo.port.onmessage = null;
-        pista.onended = null;
+        document.removeEventListener("visibilitychange", alVolver);
+        nodo.port.onmessage = pista.onended = pista.onmute = pista.onunmute = null;
         pista.stop();
         ctx.close();
+        sesionDeAudio("playback");
       },
     };
   } catch (e) {
-    flujo.getTracks().forEach(t => t.stop());
+    flujo?.getTracks().forEach(t => t.stop());
     ctx.close();
+    sesionDeAudio("playback");
     throw e;
   }
 }
@@ -172,11 +189,9 @@ export class Grabacion {
     this.alCompletar(this.trozos.length - 1, t);
   }
 
-  aFloat() {
-    const x = new Float32Array(this.largo);
-    let i = 0;
-    for (const t of this.trozos) for (let k = 0; k < t.length; k++) x[i++] = t[k] / 32768;
-    return x;
+  trozoFloat(n) {
+    const t = this.trozos[n];
+    return t ? Float32Array.from(t, v => v / 32768) : null;
   }
 
   wav() {

@@ -2,16 +2,20 @@
 <html lang="es">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<!-- La página no puede conectarse a ningún sitio: el audio y el texto no salen del ordenador. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob: data:; worker-src blob:; style-src 'unsafe-inline'; font-src data:; img-src data:; media-src blob:; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b1424">
+<meta name="google" content="notranslate">
+/*{cabecera}*/
+<!-- /*{nota-red}*/ -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src /*{conexion}*/; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob: data:; worker-src blob:; style-src 'unsafe-inline'; font-src data:; img-src data: /*{imagenes}*/; media-src blob:; base-uri 'none'; form-action 'none'">
 <title>Dictado</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23114a4c'/%3E%3Cpath d='M8 13v6M13 9v14M18 12v8M23 14v4' stroke='white' stroke-width='2.6' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2316336b'/%3E%3Cpath d='M8 13v6M13 9v14M18 12v8M23 14v4' stroke='white' stroke-width='2.6' stroke-linecap='round'/%3E%3C/svg%3E">
 <style>/*{estilos.css}*/</style>
 </head>
 <body>
 /*{iconos}*/
 
+<div id="velo"></div>
 <aside id="lateral">
   <div class="marca">
     <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M5 13v6M11 8v16M17 11v10M23 6v20M29 14v4"/></svg>
@@ -21,23 +25,26 @@
   <button id="nueva">{{plus}}Nueva transcripción</button>
   <label class="filtro">{{search}}<input id="filtro" type="search" placeholder="Buscar transcripciones" aria-label="Buscar transcripciones"></label>
   <nav id="lista" aria-label="Transcripciones"></nav>
+  <button id="modo" class="fila"></button>
   <button id="ajustes" class="fila">{{settings}}Ajustes</button>
 </aside>
 
 <main>
   <header>
     <button class="icono" id="mostrar" title="Mostrar la lista" aria-label="Mostrar la lista" hidden>{{panel-left}}</button>
-    <input id="titulo" placeholder="Sin título" aria-label="Título" maxlength="120" autocomplete="off">
+    <input id="titulo" placeholder="Sin título" aria-label="Título" maxlength="120" autocomplete="off" spellcheck="false">
     <span id="guardado" role="status"></span>
+    <button id="editar" hidden></button>
     <button id="copiar">{{copy}}<span>Copiar</span></button>
     <div class="desplegable">
-      <button id="exportar" class="principal" aria-haspopup="menu" aria-expanded="false">{{download}}Exportar{{chevron-down}}</button>
+      <button id="exportar" class="principal" aria-haspopup="menu" aria-expanded="false">{{download}}<span>Exportar</span>{{chevron-down}}</button>
       <div class="menu derecha" role="menu" hidden>
         <button role="menuitem" data-exportar="docx">{{file-text}}<span>Word<small>.docx</small></span></button>
         <button role="menuitem" data-exportar="pdf">{{file-text}}<span>PDF<small>.pdf</small></span></button>
         <button role="menuitem" data-exportar="odt">{{file-text}}<span>OpenDocument<small>.odt</small></span></button>
         <button role="menuitem" data-exportar="txt">{{file-text}}<span>Texto plano<small>.txt</small></span></button>
         <button role="menuitem" data-exportar="srt">{{captions}}<span>Subtítulos<small>.srt</small></span></button>
+        <button role="menuitem" id="juntos">{{folder-down}}<span>Texto y audio juntos<small>.zip</small></span></button>
       </div>
     </div>
   </header>
@@ -89,7 +96,7 @@
       <div id="acciones">
         <button id="vuelta" title="Vuelve a escuchar la grabación entera con más contexto y corrige el texto. Respeta lo que hayas cambiado a mano.">{{sparkles}}<span>Segunda vuelta</span></button>
         <div class="desplegable">
-          <button id="bajar-audio" aria-haspopup="menu" aria-expanded="false">{{download}}Audio{{chevron-down}}</button>
+          <button id="bajar-audio" aria-haspopup="menu" aria-expanded="false">{{download}}<span>Audio</span>{{chevron-down}}</button>
           <div class="menu arriba derecha" role="menu" hidden>
             <button role="menuitem" data-audio="mp3">{{file-audio}}<span>MP3<small>ocupa poco</small></span></button>
             <button role="menuitem" data-audio="wav">{{file-audio}}<span>WAV<small>sin comprimir</small></span></button>
@@ -120,9 +127,8 @@
     </div>
   </section>
   <div id="soltar" hidden>{{file-audio}}Suelta el audio para transcribirlo</div>
+  <div id="avisos" role="alert"></div>
 </main>
-
-<div id="avisos" role="alert"></div>
 
 <dialog id="dlg-ajustes">
   <form method="dialog">
@@ -131,16 +137,22 @@
       <select id="aj-idioma"><option value="es">Español</option><option value="en">Inglés</option><option value="it">Italiano</option><option value="pt">Portugués</option></select>
     </label>
     <label class="campo">Micrófono
-      <select id="aj-micro"><option value="">El predeterminado de Windows</option></select>
+      <select id="aj-micro"><option value="">El predeterminado del sistema</option></select>
     </label>
     <label class="campo">Vocabulario propio
-      <textarea id="aj-vocabulario" rows="4" placeholder="Un nombre o sigla por línea"></textarea>
+      <textarea id="aj-vocabulario" rows="4" placeholder="Un nombre o sigla por línea" spellcheck="false"></textarea>
       <small>Nombres propios, siglas y términos poco comunes, hasta 32. El modelo tiende a preferirlos, aunque no siempre acierta. Para aplicarlos a un audio ya transcrito, pulsa Segunda vuelta.</small>
     </label>
     <label class="interruptor"><input type="checkbox" id="aj-vuelta"><span>Segunda vuelta automática<small>Al parar un dictado, repasa la grabación entera y corrige el texto.</small></span></label>
     <label class="campo">Aspecto
-      <select id="aj-tema"><option value="">Como el sistema</option><option value="light">Claro</option><option value="dark">Oscuro</option></select>
+      <select id="aj-modo"><option value="dark">Modo noche</option><option value="light">Modo día</option><option value="light dark">Como el sistema</option></select>
     </label>
+    <div id="aj-instalar" class="campo" hidden>Instalar en el iPhone o iPad
+      <small>En Safari, pulsa Compartir y «Añadir a pantalla de inicio». Así se abre como una aplicación. Además, si pasas siete días usando Safari sin abrir esta página, Safari puede borrar sus transcripciones; instalada, no.</small>
+    </div>
+    <div class="campo">Privacidad y espacio
+      <small>El audio y el texto se procesan y se guardan solo en este aparato. <span id="espacio"></span></small>
+    </div>
     <details><summary>Atajos de teclado</summary>
       <dl><dt>Ctrl + Espacio</dt><dd>Dictar o parar</dd><dt>F7, F8, F9</dt><dd>Retroceder, reproducir, avanzar</dd><dt>Ctrl + F</dt><dd>Buscar y reemplazar</dd><dt>Clic en una palabra</dt><dd>Ir a ese momento del audio</dd></dl>
     </details>
@@ -149,6 +161,20 @@
       <pre>/*{licencias}*/</pre>
     </details>
     <div class="pie"><button class="principal">Hecho</button></div>
+  </form>
+</dialog>
+
+<dialog id="dlg-juntos">
+  <form method="dialog">
+    <h2>Descargar texto y audio juntos</h2>
+    <label class="campo">Texto
+      <select id="ju-texto"><option value="docx">Word (.docx)</option><option value="pdf">PDF</option><option value="odt">OpenDocument (.odt)</option><option value="txt">Texto plano (.txt)</option></select>
+    </label>
+    <label class="campo">Audio
+      <select id="ju-audio"><option value="mp3">MP3, ocupa poco</option><option value="wav">WAV, sin comprimir</option></select>
+    </label>
+    <p><small>Se descargan en un solo archivo ZIP. <span id="ju-cuantas"></span></small></p>
+    <div class="pie"><button value="no">Cancelar</button><button value="si" class="principal">Descargar</button></div>
   </form>
 </dialog>
 
@@ -162,6 +188,7 @@
 
 <script id="src-motor" type="text/plain">/*{motor.js}*/</script>
 <script id="src-mp3" type="text/plain">/*{mp3}*/</script>
+/*{recursos-web}*/
 <script>/*{app}*/</script>
 /*{recursos}*/
 </body>

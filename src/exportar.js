@@ -64,14 +64,15 @@ function crc32(b) {
   return ~c >>> 0;
 }
 
-function zip(archivos, tipo) {
+// archivos: [nombre, texto o Uint8Array]
+export function zip(archivos, tipo) {
   const partes = [], indice = [];
   const f = new Date();
   const hora = f.getHours() << 11 | f.getMinutes() << 5 | f.getSeconds() >> 1;
   const dia = f.getFullYear() - 1980 << 9 | f.getMonth() + 1 << 5 | f.getDate();
   let pos = 0;
   for (const [nombre, contenido] of archivos) {
-    const n = new TextEncoder().encode(nombre), d = new TextEncoder().encode(contenido);
+    const n = new TextEncoder().encode(nombre), d = typeof contenido === "string" ? new TextEncoder().encode(contenido) : contenido;
     const comun = new DataView(new ArrayBuffer(26));
     comun.setUint16(0, 20, true);
     comun.setUint16(2, 0x0800, true);  // nombres en UTF-8
@@ -137,18 +138,20 @@ export function aDocx(doc) {
   return zip([
     ["[Content_Types].xml", CAB + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
       '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
-      '<Default Extension="xml" ContentType="application/xml"/>' + parte("document", "document.main") + parte("styles", "styles") + parte("numbering", "numbering") + "</Types>"],
+      '<Default Extension="xml" ContentType="application/xml"/>' + parte("document", "document.main") + parte("styles", "styles") + parte("numbering", "numbering") + parte("footer1", "footer") + "</Types>"],
     ["_rels/.rels", CAB + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
       `<Relationship Id="rId1" Type="${REL}/officeDocument" Target="word/document.xml"/></Relationships>`],
     ["word/_rels/document.xml.rels", CAB + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
-      `<Relationship Id="rId1" Type="${REL}/styles" Target="styles.xml"/><Relationship Id="rId2" Type="${REL}/numbering" Target="numbering.xml"/></Relationships>`],
+      `<Relationship Id="rId1" Type="${REL}/styles" Target="styles.xml"/><Relationship Id="rId2" Type="${REL}/numbering" Target="numbering.xml"/><Relationship Id="rId3" Type="${REL}/footer" Target="footer1.xml"/></Relationships>`],
     ["word/styles.xml", CAB + `<w:styles ${W}><w:docDefaults><w:rPrDefault><w:rPr>` +
       '<w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="Calibri" w:cs="Calibri"/><w:sz w:val="22"/><w:szCs w:val="22"/><w:lang w:val="es-ES"/>' +
       '</w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after="160" w:line="276" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults>' +
       '<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/></w:style>' + titulo(1, 36) + titulo(2, 28) + titulo(3, 24) +
       '<w:style w:type="paragraph" w:styleId="Quote"><w:name w:val="Quote"/><w:basedOn w:val="Normal"/><w:qFormat/><w:pPr><w:ind w:left="567" w:right="567"/></w:pPr><w:rPr><w:i/></w:rPr></w:style></w:styles>'],
     ["word/numbering.xml", CAB + `<w:numbering ${W}>${numeracion}</w:numbering>`],
-    ["word/document.xml", CAB + `<w:document ${W}><w:body>${cuerpo}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/>` +
+    ["word/footer1.xml", CAB + `<w:ftr ${W}><w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r>` +
+      '<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:ftr>'],
+    ["word/document.xml", CAB + `<w:document ${W} xmlns:r="${REL}"><w:body>${cuerpo}<w:sectPr><w:footerReference w:type="default" r:id="rId3"/><w:pgSz w:w="11906" w:h="16838"/>` +
       '<w:pgMar w:top="1417" w:right="1417" w:bottom="1417" w:left="1417" w:header="708" w:footer="708" w:gutter="0"/></w:sectPr></w:body></w:document>'],
   ], TIPO + ".document");
 }
@@ -217,9 +220,10 @@ export function aOdt(doc) {
     ["styles.xml", CAB + `<office:document-styles ${NS}><office:font-face-decls><style:font-face style:name="Calibri" svg:font-family="Calibri"/></office:font-face-decls>` +
       '<office:styles><style:style style:name="Standard" style:family="paragraph"><style:paragraph-properties fo:margin-bottom="0.28cm" fo:line-height="115%"/>' +
       '<style:text-properties style:font-name="Calibri" fo:font-size="11pt" fo:language="es" fo:country="ES"/></style:style>' + titulo(1, 18) + titulo(2, 14) + titulo(3, 12) +
-      '<style:style style:name="Quotations" style:family="paragraph" style:parent-style-name="Standard"><style:paragraph-properties fo:margin-left="1cm" fo:margin-right="1cm"/><style:text-properties fo:font-style="italic"/></style:style></office:styles>' +
-      '<office:automatic-styles><style:page-layout style:name="A4"><style:page-layout-properties fo:page-width="21cm" fo:page-height="29.7cm" fo:margin="2.5cm"/></style:page-layout></office:automatic-styles>' +
-      '<office:master-styles><style:master-page style:name="Standard" style:page-layout-name="A4"/></office:master-styles></office:document-styles>'],
+      '<style:style style:name="Quotations" style:family="paragraph" style:parent-style-name="Standard"><style:paragraph-properties fo:margin-left="1cm" fo:margin-right="1cm"/><style:text-properties fo:font-style="italic"/></style:style>' +
+      '<style:style style:name="Footer" style:family="paragraph" style:parent-style-name="Standard"><style:paragraph-properties fo:text-align="center" fo:margin-bottom="0cm"/></style:style></office:styles>' +
+      '<office:automatic-styles><style:page-layout style:name="A4"><style:page-layout-properties fo:page-width="21cm" fo:page-height="29.7cm" fo:margin="2.5cm" fo:margin-bottom="1.4cm"/><style:footer-style><style:header-footer-properties fo:min-height="1.1cm" fo:margin-top="0.5cm"/></style:footer-style></style:page-layout></office:automatic-styles>' +
+      '<office:master-styles><style:master-page style:name="Standard" style:page-layout-name="A4"><style:footer><text:p text:style-name="Footer"><text:page-number text:select-page="current">1</text:page-number></text:p></style:footer></style:master-page></office:master-styles></office:document-styles>'],
     ["content.xml", CAB + `<office:document-content ${NS}><office:automatic-styles>${[...automaticos.values()].map(e => e[1]).join("")}${listas}</office:automatic-styles>` +
       `<office:body><office:text>${cuerpo}</office:text></office:body></office:document-content>`],
   ], TIPO);

@@ -3,9 +3,9 @@
 //
 //   recibe  {tipo:"iniciar", motores:[recurso…], modelo, vad, parrafos}
 //           {tipo:"empezar", idioma, vocabulario}  {tipo:"audio", x: Float32Array 16 kHz mono}  {tipo:"parar"}
-//           {tipo:"archivo", x: Float32Array 16 kHz mono, idioma, vocabulario}  {tipo:"cancelar"}
+//           {tipo:"archivo", idioma, vocabulario}  {tipo:"trozo", x: Float32Array | null al acabar, cancelado}
 //   envía   {tipo:"listo", idiomas, ms}  {tipo:"eventos", ev:[…]}  {tipo:"parado"}
-//           {tipo:"avance", hecho: 0..1}  {tipo:"archivohecho", cancelado}  {tipo:"error", fase, texto}
+//           {tipo:"pide"}: el siguiente trozo  {tipo:"archivohecho", cancelado}  {tipo:"error", fase, texto}
 //
 // Un recurso es una cadena base64 (incrustado en el HTML) o un ArrayBuffer (descargado). Puede ir en gzip.
 
@@ -17,7 +17,6 @@ const AHORRO = 1;
 let x = null;       // funciones exportadas por el WebAssembly
 let modelos = 0;    // puntero a tinyasr_models
 let sesion = 0;     // puntero a tinyasr_session (0: no se está dictando)
-let cancelado = false;
 
 const mem = () => new Uint8Array(x.memory.buffer);
 
@@ -114,23 +113,24 @@ function terminar() {
   postMessage({ tipo: "eventos", ev });
 }
 
-// Una grabación entera: solo la pasada de contexto completo, por trozos de 5 s. Entre trozo y trozo se atienden los
-// mensajes pendientes, para poder cancelar.
-async function archivo({ x: a, idioma, vocabulario }) {
-  const TROZO = 5 * 16000;
-  cancelado = false;
+// Una grabación entera: solo la pasada de contexto completo. El audio se pide por trozos, para no tener dos copias en
+// memoria y poder cancelar entre uno y otro.
+let alLlegarTrozo = null;
+
+async function archivo({ idioma, vocabulario }) {
   const f = conIdioma(idioma, (l, e, n) => x.tinyasr_file_new(modelos, l, BEAM, e, n));
   conVocabulario(x.tinyasr_file_set_context, f, vocabulario);
   const sacar = () => {
     for (let r; (r = x.tinyasr_file_next(f));) postMessage({ tipo: "eventos", ev: [{ type: "commit", words: JSON.parse(leerTexto(r)) }] });
   };
+  let cancelado = false;
   try {
-    for (let i = 0; i < a.length && !cancelado; i += TROZO) {
-      const t = a.subarray(i, i + TROZO);
-      conBytes(bytesDe(t), p => x.tinyasr_file_push(f, p, t.length));
+    for (;;) {
+      const m = await new Promise(r => { alLlegarTrozo = r; postMessage({ tipo: "pide" }); });
+      cancelado = m.cancelado;
+      if (!m.x) break;
+      conBytes(bytesDe(m.x), p => x.tinyasr_file_push(f, p, m.x.length));
       sacar();
-      postMessage({ tipo: "avance", hecho: Math.min(1, (i + TROZO) / a.length) });
-      await new Promise(r => setTimeout(r));
     }
     if (!cancelado) { x.tinyasr_file_finish(f); sacar(); }
   } finally { x.tinyasr_file_free(f); }
@@ -144,7 +144,7 @@ onmessage = async ({ data: m }) => {
     else if (m.tipo === "audio") audio(m.x);
     else if (m.tipo === "parar") { terminar(); postMessage({ tipo: "parado" }); }
     else if (m.tipo === "archivo") await archivo(m);
-    else if (m.tipo === "cancelar") cancelado = true;
+    else if (m.tipo === "trozo") alLlegarTrozo(m);
   } catch (e) {
     postMessage({ tipo: "error", fase: m.tipo, texto: String(e && e.message || e) });
   }

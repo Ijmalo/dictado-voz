@@ -100,19 +100,21 @@ function poner(tr, pos, clip, palabras, marcas = []) {
   return pos;
 }
 
-export function crearEditor({ elemento, alCambiar, alSeleccionar, alPulsarPalabra }) {
+export function crearEditor({ elemento, vacio = "Pulsa Dictar y habla, abre un archivo de audio o escribe directamente.", alCambiar, alSeleccionar, alPulsarPalabra }) {
   const editor = new Editor({
     element: elemento,
     extensions: [
       StarterKit.configure({ heading: { levels: [1, 2, 3] }, code: false, codeBlock: false, horizontalRule: false, link: false, trailingNode: false }),
       Highlight,
       TextAlign.configure({ types: ["heading", "paragraph"] }),
-      Placeholder.configure({ placeholder: "Pulsa Dictar y habla, abre un archivo de audio o escribe directamente." }),
+      Placeholder.configure({ placeholder: vacio, showOnlyWhenEditable: false }),
       CharacterCount,
       Palabra,
     ],
     editorProps: {
-      attributes: { "aria-label": "Texto", role: "textbox", "aria-multiline": "true", spellcheck: "true", lang: "es" },
+      attributes: { "aria-label": "Texto", role: "textbox", "aria-multiline": "true",
+        // Apagados porque algunos navegadores revisan o completan el texto en sus servidores.
+        spellcheck: "false", autocorrect: "off", writingsuggestions: "false", translate: "no", lang: "es" },
       handleClick(vista, pos) {
         const marca = vista.state.doc.nodeAt(pos)?.marks.find(m => m.type.name === "palabra");
         if (marca && vista.state.selection.empty) alPulsarPalabra(marca.attrs.id);
@@ -206,7 +208,7 @@ export function crearEditor({ elemento, alCambiar, alSeleccionar, alPulsarPalabr
 
     // Cambia en el texto solo lo que la pasada nueva oye distinto, y respeta lo que se haya tocado a mano: un cambio se
     // aplica si las palabras a las que sustituye siguen como las escribió el motor. Actualiza clip.palabras y devuelve
-    // cuántos cambios ha hecho y cuántos se ha saltado.
+    // cuántos cambios ha hecho, en cuántos sitios ha partido un párrafo y cuántos cambios se ha saltado.
     combinar(clip, nuevas) {
       const { state } = editor, { doc } = state, donde = indice(doc);
       const viejas = clip.palabras, final = [], retiradas = [], ops = [];
@@ -265,7 +267,7 @@ export function crearEditor({ elemento, alCambiar, alSeleccionar, alPulsarPalabr
       if (tr.docChanged) vista().dispatch(tr);
       clip.palabras = final;
       clip.viejas = [...(clip.viejas || []), ...retiradas];
-      return { hechos: ops.filter(o => !o.parrafo).length, omitidos };
+      return { hechos: ops.filter(o => !o.parrafo).length, parrafos: ops.filter(o => o.parrafo).length, omitidos };
     },
 
     // ---- Buscar y reemplazar ----

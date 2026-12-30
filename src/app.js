@@ -1,9 +1,9 @@
 // La página: une el motor, el audio, el editor, el almacén y la exportación.
-import { HZ, Grabacion, abrirMicrofono, leerArchivo } from "./audio.js";
+import { HZ, Grabacion, abrirMicrofono, leerArchivo, sesionDeAudio } from "./audio.js";
 import { convertir, palabraEn, unir } from "./palabras.js";
 import { crearEditor } from "./editor.js";
 import { crearReproductor, reloj } from "./reproductor.js";
-import { aDocx, aOdt, aPdf, aSrt, aTxt, fueraDelPdf } from "./exportar.js";
+import { aDocx, aOdt, aPdf, aSrt, aTxt, fueraDelPdf, zip } from "./exportar.js";
 import * as almacen from "./almacen.js";
 
 const $ = id => document.getElementById(id);
@@ -11,12 +11,41 @@ const todos = s => document.querySelectorAll(s);
 const icono = n => `<svg class="i" aria-hidden="true"><use href="#i-${n}"/></svg>`;
 const nuevoId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 
-// Dónde están el motor y los modelos: incrustados al final de este mismo HTML, en base64. La versión publicada en
-// https solo tendrá que cambiar esta función para descargarlos (el motor también acepta ArrayBuffer).
-function recurso(nombre) {
-  const el = $("r-" + nombre), datos = el.textContent;
-  el.remove();
+// Pantalla táctil sin ratón: el teclado tapa media pantalla, así que solo se edita después de pulsar Editar, y tocar una
+// palabra lleva al audio.
+const TACTIL = matchMedia("(hover: none) and (pointer: coarse)").matches;
+const IOS = /iP(hone|ad|od)/.test(navigator.userAgent) || navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1;
+const INSTALADA = navigator.standalone || matchMedia("(display-mode: standalone)").matches;
+const WEB = window.RECURSOS;  // solo en la versión publicada: nombre -> [dirección, bytes]
+
+// Dónde están el motor y los modelos. En el archivo suelto, al final del mismo HTML y en base64. En la versión publicada
+// se descargan la primera vez y se quedan en el navegador.
+async function recurso(nombre) {
+  if (!WEB) {
+    const el = $("r-" + nombre), datos = el.textContent;
+    el.remove();
+    return datos;
+  }
+  const [url] = WEB[nombre];
+  const guardados = await window.caches?.open("dictado-recursos").catch(() => null);
+  const antes = await guardados?.match(url);
+  if (antes) { bajados += WEB[nombre][1]; return antes.arrayBuffer(); }
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(`${r.status} al descargar ${url}`);
+  const partes = [], lector = r.body.getReader();
+  for (let p; !(p = await lector.read()).done;) {
+    partes.push(p.value);
+    bajados += p.value.length;
+    contarDescarga();
+  }
+  const datos = await new Blob(partes).arrayBuffer();
+  await guardados?.put(url, new Response(datos)).catch(() => {});  // sin sitio: se volverá a descargar
   return datos;
+}
+let bajados = 0;
+function contarDescarga() {
+  const total = Object.values(WEB).reduce((s, r) => s + r[1], 0);
+  if (estado === "cargando") $("estado").textContent = `Descargando el modelo de voz, solo esta vez… ${Math.min(100, Math.round(100 * bajados / total))} %`;
 }
 
 function hiloDe(id) {
@@ -25,7 +54,7 @@ function hiloDe(id) {
 
 // ---- Ajustes ----
 
-const ajustes = { idioma: "es", micro: "", vocabulario: [], vuelta: true, tema: "", velocidad: 1, lista: true };
+const ajustes = { idioma: "es", micro: "", vocabulario: [], vuelta: true, modo: "dark", velocidad: 1, lista: true, juntos: { texto: "docx", audio: "mp3" } };
 try { Object.assign(ajustes, JSON.parse(localStorage.getItem("dictado.ajustes"))); } catch { /* los de fábrica */ }
 function guardarAjustes() {
   try { localStorage.setItem("dictado.ajustes", JSON.stringify(ajustes)); } catch { /* duran lo que la página */ }
@@ -58,16 +87,22 @@ function cambiar(nuevo) {
   pintarClips();
 }
 
-function avisar(texto, error = false) {
+// accion: {texto, hacer}, un botón dentro del aviso
+function avisar(texto, error = false, accion = null) {
   const a = document.createElement("div");
   a.className = "aviso" + (error ? " error" : "");
   a.append(Object.assign(document.createElement("span"), { textContent: texto }));
+  if (accion) {
+    const b = Object.assign(document.createElement("button"), { className: "accion", textContent: accion.texto });
+    b.onclick = () => { a.remove(); accion.hacer(); };
+    a.append(b);
+  }
   const x = Object.assign(document.createElement("button"), { className: "icono", innerHTML: icono("x"), title: "Cerrar" });
   x.onclick = () => a.remove();
   a.append(x);
   $("avisos").append(a);
   while ($("avisos").children.length > 3) $("avisos").firstChild.remove();
-  setTimeout(() => a.remove(), error ? 14000 : 6000);
+  setTimeout(() => a.remove(), accion ? 60000 : error ? 14000 : 8000);
 }
 
 function confirmar(titulo, texto, si) {
@@ -84,6 +119,7 @@ function confirmar(titulo, texto, si) {
 
 const ed = crearEditor({
   elemento: $("editor"),
+  vacio: TACTIL ? "Pulsa Dictar y habla, abre un archivo de audio o pulsa Editar para escribir." : undefined,
   alCambiar: () => { guardarPronto(); contarPalabras(); },
   alSeleccionar: () => queueMicrotask(pintarBarra),
   alPulsarPalabra(id) {
@@ -133,8 +169,18 @@ function contarPalabras() {
   $("copiar").disabled = $("exportar").disabled = ed.vacio();
 }
 
+function editar(si) {
+  ed.editor.setEditable(si, false);
+  document.body.classList.toggle("leyendo", !si);
+  $("editar").innerHTML = si ? icono("check") + "<span>Hecho</span>" : icono("pencil") + "<span>Editar</span>";
+  if (si && TACTIL) ed.editor.commands.focus();
+  else if (TACTIL) document.activeElement?.blur();
+}
+$("editar").hidden = !TACTIL;
+$("editar").onclick = () => editar(!ed.editor.isEditable);
+
 // Pulsar en el hueco de debajo del texto lleva el cursor al final.
-$("papel").onclick = e => { if (e.target === $("papel") || e.target === $("editor")) ed.editor.commands.focus("end"); };
+$("papel").onclick = e => { if (ed.editor.isEditable && e.target === $("papel") || e.target === $("editor")) ed.editor.commands.focus("end"); };
 
 // Mantiene a la vista lo que se dicta o lo que suena, sin pelearse con quien esté leyendo otra parte.
 function acompanar(donde, soloSiCerca) {
@@ -206,6 +252,7 @@ function mostrar(contenido, suyos) {
   pintarLista();
   pintarClips();
   if (clips.length) elegir(clips[0]);
+  if (TACTIL) editar(false);
 }
 
 async function abrir(f) {
@@ -215,7 +262,7 @@ async function abrir(f) {
   const d = await almacen.leer(f.id);
   ficha = f;
   mostrar(d?.contenido, d?.clips || []);
-  if (matchMedia("(max-width: 860px)").matches) verLista(false);
+  if (estrecha()) verLista(false);
 }
 
 async function eliminar(f) {
@@ -262,20 +309,22 @@ $("nueva").onclick = async () => {
   if (!libre()) return avisar("Para el dictado o espera a que termine la transcripción antes de empezar otra.");
   await guardarYa();
   nueva();
-  ed.editor.commands.focus();
+  if (!TACTIL) ed.editor.commands.focus();
+  else if (estrecha()) verLista(false);
 };
 $("filtro").oninput = pintarLista;
 $("titulo").oninput = () => { ficha.titulo = $("titulo").value.trim(); ficha.tituloPropio = ficha.titulo !== ""; guardarPronto(); };
 $("titulo").onkeydown = e => { if (e.key === "Enter") ed.editor.commands.focus(); };
 
+const estrecha = () => matchMedia("(max-width: 860px)").matches;
 function verLista(si) {
-  ajustes.lista = si;
-  guardarAjustes();
+  if (!estrecha()) { ajustes.lista = si; guardarAjustes(); }
   document.body.classList.toggle("sin-lista", !si);
   $("mostrar").hidden = si;
 }
 $("ocultar").onclick = () => verLista(false);
 $("mostrar").onclick = () => verLista(true);
+$("velo").onclick = () => verLista(false);
 
 // ---- Grabaciones ----
 
@@ -371,22 +420,33 @@ $("borrar-clip").onclick = async () => {
 let motor;
 let tarea = null;  // lo que se está transcribiendo: {clip, vuelta: ¿es la segunda vuelta?, palabras, acabar}
 
-function arrancar() {
+async function arrancar() {
   motor = hiloDe("src-motor");
   motor.onmessage = ({ data: m }) => {
     if (m.tipo === "listo") cambiar("listo");
     else if (m.tipo === "eventos") for (const e of m.ev) alOir(e);
     else if (m.tipo === "parado") dictadoTerminado();
-    else if (m.tipo === "avance") $("avance").value = m.hecho;
+    else if (m.tipo === "pide") darTrozo();
     else if (m.tipo === "archivohecho") tarea.acabar(m);
     else if (m.tipo === "error") falloDelMotor(m.texto);
   };
   motor.onerror = e => falloDelMotor(e.message || "no se pudo iniciar");
-  motor.postMessage({
-    tipo: "iniciar",
-    motores: [recurso("motor-relaxed.wasm"), recurso("motor.wasm")],
-    modelo: recurso("modelo.tzf"), vad: recurso("silero_vad.onnx"), parrafos: recurso("tinypar.tpar"),
-  });
+  try {
+    const [rapido, normal, vad, parrafos, modelo] = await Promise.all(["motor-relaxed.wasm", "motor.wasm", "silero_vad.onnx", "tinypar.tpar", "modelo.tzf"].map(recurso));
+    motor.postMessage({ tipo: "iniciar", motores: [rapido, normal], modelo, vad, parrafos });
+    if (estado === "cargando") $("estado").textContent = "Cargando el modelo de voz…";
+  } catch (e) {
+    cambiar("roto");
+    $("estado").textContent = "Sin modelo de voz.";
+    avisar(`No he podido descargar el modelo de voz (${e.message}). Comprueba la conexión y recarga la página: solo hace falta la primera vez.`, true);
+  }
+}
+
+// El siguiente trozo de la grabación que se está transcribiendo.
+function darTrozo() {
+  const g = grabaciones.get(tarea.clip.id), x = tarea.cancelado ? null : g.trozoFloat(tarea.n);
+  $("avance").value = tarea.n++ / g.trozos.length;
+  motor.postMessage({ tipo: "trozo", x, cancelado: !!tarea.cancelado }, x ? [x.buffer] : []);
 }
 
 function falloDelMotor(motivo) {
@@ -396,10 +456,13 @@ function falloDelMotor(motivo) {
   ed.acabarVoz();
   sinGuardar = true;
   guardarYa();
+  const enVuelta = tarea?.vuelta;
   tarea = null;
+  dormir(true);
   cambiar("roto");
   $("estado").textContent = "Recarga la página para volver a dictar.";
-  avisar(`El reconocimiento de voz ha fallado (${motivo}). Tu texto y tu audio están guardados.`, true);
+  avisar(enVuelta ? `La segunda vuelta ha fallado (${motivo}) y no se ha aplicado: el texto es el del dictado en vivo.`
+    : `El reconocimiento de voz ha fallado (${motivo}). Tu texto y tu audio están guardados.`, true);
 }
 
 function alOir(e) {
@@ -420,55 +483,71 @@ function alOir(e) {
 
 // Transcribe entera una grabación. vuelta: compara con el texto que ya hay, en vez de escribirlo.
 async function transcribir(c, vuelta, rotulo) {
-  tarea = { clip: c, vuelta, palabras: [] };
+  tarea = { clip: c, vuelta, palabras: [], n: 0, cancelado: false };
   $("avance").value = 0;
   $("tarea-texto").textContent = rotulo;
   if (!vuelta) ed.empezarVoz(true);
   cambiar("transcribiendo");
-  const x = grabaciones.get(c.id).aFloat();
+  dormir(false);
   const { cancelado } = await new Promise(r => {
     tarea.acabar = r;
-    motor.postMessage({ tipo: "archivo", x, ...paraElMotor() }, [x.buffer]);
+    motor.postMessage({ tipo: "archivo", ...paraElMotor() });
   });
   const { palabras } = tarea;
   tarea = null;
-  let cambios = null;
+  dormir(true);
   if (!vuelta) ed.acabarVoz();
-  else if (!cancelado) cambios = ed.combinar(c, palabras);
-  if (!cancelado) { c.vuelta = true; c.idioma = ajustes.idioma; }
+  // Si no oye nada donde antes había palabras, algo ha ido mal: no se borra el texto por eso.
+  const vacia = vuelta && !palabras.length && c.palabras.length > 0;
+  const cambios = vuelta && !cancelado && !vacia ? ed.combinar(c, palabras) : null;
+  if (!cancelado && !vacia) { c.vuelta = true; c.idioma = ajustes.idioma; }
   cambiar("listo");
   sonido.dibujar();
   guardarPronto();
-  return { cancelado, cambios };
+  return { cancelado, vacia, cambios };
 }
 
 async function segundaVuelta(automatica) {
   const c = clip;
-  const { cancelado, cambios } = await transcribir(c, true, automatica ? "Segunda vuelta" : `Segunda vuelta de ${c.nombre}`);
-  if (cancelado) return;
-  const { hechos, omitidos } = cambios;
-  const saltados = omitidos ? ` He dejado ${omitidos === 1 ? "un sitio" : omitidos + " sitios"} como estaba${omitidos === 1 ? "" : "n"} porque lo${omitidos === 1 ? "" : "s"} habías cambiado tú.` : "";
-  avisar(hechos ? `Segunda vuelta terminada: ${hechos} ${hechos === 1 ? "corrección" : "correcciones"} en el texto.${saltados}` : `Segunda vuelta terminada: no ha encontrado nada que corregir.${saltados}`);
+  const { cancelado, vacia, cambios } = await transcribir(c, true, automatica ? "Segunda vuelta" : `Segunda vuelta de ${c.nombre}`);
+  if (cancelado) return avisar("Segunda vuelta cancelada: el texto se queda como estaba. Puedes lanzarla después con su botón.");
+  if (vacia) return avisar("La segunda vuelta no ha reconocido nada y no se ha aplicado: el texto se queda como estaba.", true);
+  const { hechos, parrafos, omitidos } = cambios, uno = (n, s, p) => `${n} ${n === 1 ? s : p}`;
+  const resultado = hechos ? `He corregido el texto en ${uno(hechos, "sitio", "sitios")}.`
+    : parrafos ? "Ha oído las mismas palabras; solo he repartido el texto en párrafos."
+    : omitidos ? "No he cambiado nada."
+    : "No ha encontrado nada que corregir, así que el texto no cambia.";
+  avisar(`Segunda vuelta hecha sobre ${reloj(c.segundos)} de audio. ${resultado}` +
+    (omitidos ? ` He respetado ${uno(omitidos, "sitio que habías", "sitios que habías")} cambiado tú.` : ""));
 }
 $("vuelta").onclick = () => segundaVuelta(false);
-$("cancelar").onclick = () => motor.postMessage({ tipo: "cancelar" });
+$("cancelar").onclick = () => { if (tarea) tarea.cancelado = true; };
 
 // ---- Dictado ----
 
 let micro = null, enPausa = false;
 
+// Con la pantalla apagada, el móvil corta el micrófono y frena la transcripción.
+let vela = null;
+async function dormir(si) {
+  if (si) { vela?.release().catch(() => {}); vela = null; return; }
+  try { vela ||= await navigator.wakeLock?.request("screen"); } catch { /* no quiere: seguimos igual */ }
+}
+addEventListener("visibilitychange", () => { if (!document.hidden && vela?.released) { vela = null; dormir(libre()); } });
+
 const FALLOS_MICRO = {
-  NotAllowedError: "El navegador no tiene permiso para usar el micrófono. Permítelo en el icono junto a la dirección. Si ya lo está, mira en Windows: Configuración > Privacidad y seguridad > Micrófono.",
+  NotAllowedError: IOS ? "Safari no tiene permiso para usar el micrófono. Pulsa el icono de la página, junto a la dirección, y permite el micrófono en Ajustes del sitio web."
+    : "El navegador no tiene permiso para usar el micrófono. Permítelo en el icono junto a la dirección. Si ya lo está, mira en Windows: Configuración > Privacidad y seguridad > Micrófono.",
   NotFoundError: "No encuentro ningún micrófono conectado.",
   NotReadableError: "No puedo abrir el micrófono. Puede que lo esté usando otro programa.",
-  NotSupportedError: "Este navegador no deja usar el micrófono en esta página. Prueba con Edge o Chrome.",
+  NotSupportedError: "Este navegador no deja usar el micrófono en esta página. La página tiene que abrirse con https o como archivo en el ordenador.",
 };
 
 async function dictar() {
   if (estado === "dictando") return parar();
   if (estado === "transcribiendo" && tarea?.vuelta) {  // la segunda vuelta puede esperar; el dictado no
     const acabada = new Promise(r => { const { acabar } = tarea; tarea.acabar = m => { acabar(m); setTimeout(r); }; });
-    motor.postMessage({ tipo: "cancelar" });
+    tarea.cancelado = true;
     await acabada;
   }
   if (estado !== "listo") return;
@@ -492,7 +571,12 @@ async function dictar() {
     motor.postMessage({ tipo: "audio", x }, [x.buffer]);
   };
   const alCortarse = () => { if (estado === "dictando") { parar(); avisar("El micrófono se ha desconectado. Lo grabado está guardado.", true); } };
-  const pedir = () => abrirMicrofono({ alRecibir, alCortarse, aparato: ajustes.micro, tratado });
+  const alInterrumpirse = si => {
+    if (estado !== "dictando") return;
+    if (si) avisar("El sistema ha silenciado el micrófono. Lo que digas ahora no se graba.", true);
+    else avisar("El micrófono vuelve a funcionar.");
+  };
+  const pedir = () => abrirMicrofono({ alRecibir, alCortarse, alInterrumpirse, aparato: ajustes.micro, tratado });
   const reabrir = async () => {
     micro?.cerrar();
     micro = null;
@@ -511,8 +595,9 @@ async function dictar() {
   g = new Grabacion(guardarTrozo(c));
   grabaciones.set(c.id, g);
   enPausa = false;
+  dormir(false);
   ed.suena(null);
-  ed.empezarVoz(false);
+  ed.empezarVoz(!ed.editor.isEditable);
   motor.postMessage({ tipo: "empezar", ...paraElMotor() });
   sonido.poner(g, true);
   $("tiempo").textContent = "0:00";
@@ -524,6 +609,7 @@ function parar() {
   micro?.cerrar();
   micro = null;
   grabaciones.get(clip.id).volcar();
+  dormir(true);
   pausar(false);
   cambiar("cerrando");
   motor.postMessage({ tipo: "parar" });
@@ -597,7 +683,17 @@ $("copiar").onclick = async () => {
 
 const paraArchivo = t => (t || "Transcripción").replace(/[\\/:*?"<>|\u0000-\u001f…]+/g, " ").replace(/\s+/g, " ").replace(/[. ]+$/, "").trim().slice(0, 100) || "Transcripción";
 
-function descargar(blob, nombre) {
+// En el ordenador, a la carpeta de descargas. En el móvil, la hoja de compartir, que deja guardar en Archivos o enviarlo.
+async function descargar(blob, nombre) {
+  const archivo = TACTIL && new File([blob], nombre, { type: blob.type });
+  if (archivo && navigator.canShare?.({ files: [archivo] })) {
+    try { return await navigator.share({ files: [archivo] }); }
+    catch (e) {
+      if (e.name === "AbortError") return;
+      // Safari solo deja compartir justo después de pulsar, y crear el archivo puede haber tardado.
+      if (e.name === "NotAllowedError") return avisar(`${nombre} está listo.`, false, { texto: "Guardar", hacer: () => descargar(blob, nombre) });
+    }
+  }
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
   a.download = nombre;
@@ -605,34 +701,82 @@ function descargar(blob, nombre) {
   setTimeout(() => URL.revokeObjectURL(a.href), 60000);
 }
 
+const TEXTOS = { txt: aTxt, docx: aDocx, odt: aOdt, pdf: d => aPdf(d, paraArchivo(ficha.titulo)) };
+
+function avisarDelPdf(formato) {
+  const fuera = formato === "pdf" ? fueraDelPdf(ed.texto()) : [];
+  if (fuera.length) avisar(`El PDF no puede escribir estos caracteres y ha puesto «?»: ${fuera.join(" ")}  En Word y ODT salen bien.`, true);
+}
+
 function exportar(formato) {
-  const doc = ed.json(), nombre = paraArchivo(ficha.titulo);
+  const nombre = paraArchivo(ficha.titulo);
   if (formato === "srt") {
     if (!clip?.palabras.length) return avisar("Los subtítulos necesitan una grabación o un archivo de audio transcrito.");
     return descargar(aSrt(ed.porBloques(), id => palabraDe(clip, id)), nombre + ".srt");
   }
-  descargar({ txt: aTxt, docx: aDocx, odt: aOdt, pdf: d => aPdf(d, nombre) }[formato](doc), `${nombre}.${formato}`);
-  const fuera = formato === "pdf" ? fueraDelPdf(ed.texto()) : [];
-  if (fuera.length) avisar(`El PDF no puede escribir estos caracteres y ha puesto «?»: ${fuera.join(" ")}  En Word y ODT salen bien.`, true);
+  descargar(TEXTOS[formato](ed.json()), `${nombre}.${formato}`);
+  avisarDelPdf(formato);
 }
 todos("[data-exportar]").forEach(b => { b.onclick = () => exportar(b.dataset.exportar); });
 
+// alAvanzar(0..1)
+function aMp3(g, alAvanzar) {
+  return new Promise((ok, mal) => {
+    const hilo = hiloDe("src-mp3");
+    hilo.onmessage = ({ data: m }) => { if (m.mp3) { hilo.terminate(); ok(m.mp3); } else alAvanzar(m.avance); };
+    hilo.onerror = () => { hilo.terminate(); mal(new Error("no he podido crear el MP3; prueba con WAV")); };
+    hilo.postMessage({ trozos: g.trozos, hz: HZ });
+  });
+}
+
+const contarMp3 = de => v => { if (estado === "listo") $("estado").textContent = `Creando el MP3${de}… ${Math.round(100 * v)} %`; };
+const audioDe = (g, formato, de = "") => formato === "wav" ? g.wav() : aMp3(g, contarMp3(de));
+
+async function preparando(f) {
+  $("bajar-audio").disabled = $("exportar").disabled = true;
+  try { await f(); }
+  catch (e) { avisar(`No he podido preparar la descarga: ${e.message}.`, true); }
+  if (libre()) $("estado").textContent = "";
+  $("bajar-audio").disabled = false;
+  contarPalabras();
+}
+
 function bajarAudio(formato) {
-  const c = clip, g = grabaciones.get(c.id);
+  const c = clip;
   const nombre = c.archivo ? paraArchivo(c.nombre.replace(/\.[^.]+$/, "")) : paraArchivo(`${ficha.titulo || "Transcripción"} - ${c.nombre}`);
-  if (formato === "wav") return descargar(g.wav(), nombre + ".wav");
-  const hilo = hiloDe("src-mp3");
-  $("bajar-audio").disabled = true;
-  hilo.onmessage = ({ data: m }) => {
-    if (!m.mp3) return void ($("estado").textContent = `Creando el MP3… ${Math.round(100 * m.avance)} %`);
-    descargar(m.mp3, nombre + ".mp3");
-    acabar();
-  };
-  hilo.onerror = () => { acabar(); avisar("No he podido crear el MP3. Prueba con WAV.", true); };
-  const acabar = () => { hilo.terminate(); $("bajar-audio").disabled = false; $("estado").textContent = ""; };
-  hilo.postMessage({ trozos: g.trozos, hz: HZ });
+  preparando(async () => descargar(await audioDe(grabaciones.get(c.id), formato), `${nombre}.${formato}`));
 }
 todos("[data-audio]").forEach(b => { b.onclick = () => bajarAudio(b.dataset.audio); });
+
+// ---- Texto y audio a la vez, en un ZIP ----
+
+$("juntos").onclick = () => {
+  if (!clips.length) return avisar("Esta transcripción no tiene audio. Descarga solo el texto.");
+  $("ju-texto").value = ajustes.juntos.texto;
+  $("ju-audio").value = ajustes.juntos.audio;
+  $("ju-cuantas").textContent = clips.length > 1 ? `Se incluyen las ${clips.length} grabaciones de esta transcripción.` : "";
+  $("dlg-juntos").returnValue = "";
+  $("dlg-juntos").showModal();
+};
+$("dlg-juntos").onclose = () => {
+  if ($("dlg-juntos").returnValue !== "si") return;
+  const { texto, audio } = ajustes.juntos = { texto: $("ju-texto").value, audio: $("ju-audio").value };
+  guardarAjustes();
+  preparando(async () => {
+    const nombre = paraArchivo(ficha.titulo), usados = new Set();
+    const dentro = [[`${nombre}.${texto}`, new Uint8Array(await TEXTOS[texto](ed.json()).arrayBuffer())]];
+    for (const [i, c] of clips.entries()) {
+      const g = grabaciones.get(c.id) || Grabacion.deTrozos(await almacen.leerAudio(c.id) || []);
+      const blob = await audioDe(g, audio, clips.length > 1 ? ` ${i + 1} de ${clips.length}` : "");
+      let n = paraArchivo(c.archivo ? c.nombre.replace(/\.[^.]+$/, "") : c.nombre);
+      while (usados.has(n)) n += " (otra)";
+      usados.add(n);
+      dentro.push([`${n}.${audio}`, new Uint8Array(await blob.arrayBuffer())]);
+    }
+    descargar(zip(dentro, "application/zip"), nombre + ".zip");
+    avisarDelPdf(texto);
+  });
+};
 
 // ---- Menús ----
 
@@ -696,14 +840,25 @@ $("buscador").onkeydown = e => {
 
 // ---- Ventana de ajustes ----
 
-function aplicarTema() { document.documentElement.style.colorScheme = ajustes.tema || ""; sonido.dibujar(); }
+function aplicarModo() {
+  document.documentElement.style.colorScheme = ajustes.modo;
+  const noche = ajustes.modo === "dark" || ajustes.modo === "light dark" && matchMedia("(prefers-color-scheme: dark)").matches;
+  $("modo").innerHTML = noche ? icono("sun") + "Modo día" : icono("moon") + "Modo noche";
+  $("modo").onclick = () => { ajustes.modo = noche ? "light" : "dark"; guardarAjustes(); aplicarModo(); };
+  document.querySelector("meta[name=theme-color]").content = noche ? "#0b1424" : "#ffffff";
+  sonido.dibujar();
+}
 
 $("ajustes").onclick = async () => {
   $("aj-idioma").value = ajustes.idioma;
   $("aj-vocabulario").value = ajustes.vocabulario.join("\n");
   $("aj-vuelta").checked = ajustes.vuelta;
-  $("aj-tema").value = ajustes.tema;
+  $("aj-modo").value = ajustes.modo;
   $("dlg-ajustes").showModal();
+  navigator.storage?.estimate?.().then(({ usage, quota }) => {
+    const mb = n => n > 1e9 ? `${(n / 1e9).toLocaleString("es", { maximumFractionDigits: 1 })} GB` : `${Math.round(n / 1e6)} MB`;
+    $("espacio").textContent = `Ocupado: ${mb(usage)} de los ${mb(quota)} que deja usar este navegador. Una hora de audio ocupa unos 115 MB.`;
+  }).catch(() => {});
   const aparatos = (await navigator.mediaDevices?.enumerateDevices().catch(() => []) || []).filter(d => d.kind === "audioinput" && d.label && !["default", "communications"].includes(d.deviceId));
   $("aj-micro").replaceChildren($("aj-micro").options[0], ...aparatos.map(d => new Option(d.label, d.deviceId)));
   $("aj-micro").value = aparatos.some(d => d.deviceId === ajustes.micro) ? ajustes.micro : "";
@@ -711,7 +866,7 @@ $("ajustes").onclick = async () => {
 $("aj-idioma").onchange = () => { ajustes.idioma = $("aj-idioma").value; guardarAjustes(); };
 $("aj-micro").onchange = () => { ajustes.micro = $("aj-micro").value; guardarAjustes(); };
 $("aj-vuelta").onchange = () => { ajustes.vuelta = $("aj-vuelta").checked; guardarAjustes(); };
-$("aj-tema").onchange = () => { ajustes.tema = $("aj-tema").value; guardarAjustes(); aplicarTema(); };
+$("aj-modo").onchange = () => { ajustes.modo = $("aj-modo").value; guardarAjustes(); aplicarModo(); };
 $("aj-vocabulario").oninput = () => {
   ajustes.vocabulario = $("aj-vocabulario").value.split(/[\n,;]/).map(t => t.trim()).filter(Boolean).slice(0, 32);
   guardarAjustes();
@@ -746,8 +901,9 @@ async function traerTextoAntiguo() {
 }
 
 async function iniciar() {
-  aplicarTema();
-  verLista(ajustes.lista);
+  aplicarModo();
+  verLista(ajustes.lista && !estrecha());
+  editar(!TACTIL);
   $("velocidad").value = ajustes.velocidad;
   sonido.velocidad(ajustes.velocidad);
   try { await almacen.abrir(); fichas = await almacen.listar(); } catch (e) { falloAlGuardar(e); }
@@ -760,5 +916,23 @@ async function iniciar() {
   cambiar(estado);
 }
 iniciar();
+sesionDeAudio("playback");
+$("aj-instalar").hidden = !(WEB && IOS && !INSTALADA);
+document.body.classList.toggle("tactil", TACTIL);
+
+new ResizeObserver(() => document.body.style.setProperty("--alto-panel", $("panel").offsetHeight + "px")).observe($("panel"));
+
+// El teclado del móvil no encoge la página: se ajusta a lo que queda a la vista.
+if (TACTIL && window.visualViewport) {
+  visualViewport.onresize = () => {
+    const tapado = innerHeight - visualViewport.height * visualViewport.scale > 150;  // y no una ampliación con dos dedos
+    document.body.classList.toggle("tecleando", tapado);
+    document.body.style.height = tapado ? visualViewport.height + "px" : "";
+    if (tapado) scrollTo(0, 0);
+  };
+}
+
+// La versión publicada funciona sin conexión después de abrirla una vez.
+if (WEB) navigator.serviceWorker?.register("sw.js").catch(() => {});
 // Los modelos van detrás de este código en el HTML: se espera a tenerlos, con la página ya pintada.
 addEventListener("DOMContentLoaded", () => requestAnimationFrame(() => setTimeout(arrancar)));

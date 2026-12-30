@@ -12,6 +12,7 @@ export const reloj = s => {
 export function crearReproductor({ lienzo, rotulo, alAvanzar, alCambiar, textoEn }) {
   const audio = new Audio();
   let grabacion = null, enVivo = false, url = null, encima = null, arrastrando = false;
+  let ahora = 0;  // el segundo elegido; el audio lo sigue cuando puede: Safari no lo carga hasta que se pulsa reproducir
 
   const duracion = () => grabacion?.segundos || 0;
   const alto = p => Math.max(0, 1 + 20 * Math.log10(p + 1e-6) / 50);
@@ -38,7 +39,7 @@ export function crearReproductor({ lienzo, rotulo, alAvanzar, alCambiar, textoEn
       for (let i = desde; i < fin; i++) pinta((i - desde) * (BARRA + HUECO), Math.max(BARRA, alto(Math.max(picos[2 * i], picos[2 * i + 1])) * al), color("--onda-graba"));
       return;
     }
-    const hecho = audio.currentTime / duracion();
+    const hecho = ahora / duracion();
     for (let i = 0; i < barras; i++) {
       const a = Math.floor(i * picos.length / barras), b = Math.max(a + 1, Math.floor((i + 1) * picos.length / barras));
       let p = 0;
@@ -51,15 +52,22 @@ export function crearReproductor({ lienzo, rotulo, alAvanzar, alCambiar, textoEn
   }
 
   function latido() {
-    alAvanzar(audio.currentTime);
+    ahora = audio.currentTime;
+    alAvanzar(ahora);
     dibujar();
     if (!audio.paused) requestAnimationFrame(latido);
   }
   audio.onplay = () => { alCambiar(); latido(); };
   audio.onpause = audio.onended = () => { alCambiar(); dibujar(); };
-  audio.onseeked = () => { alAvanzar(audio.currentTime); dibujar(); };
+  audio.onloadedmetadata = () => { if (Math.abs(audio.currentTime - ahora) > 0.05) audio.currentTime = ahora; };
 
-  const saltar = t => { if (grabacion && !enVivo) audio.currentTime = Math.max(0, Math.min(duracion() - 0.05, t)); };
+  function saltar(t) {
+    if (!grabacion || enVivo) return;
+    ahora = Math.max(0, Math.min(duracion() - 0.05, t));
+    if (audio.readyState) audio.currentTime = ahora;
+    alAvanzar(ahora);
+    dibujar();
+  }
 
   const fraccion = e => {
     const r = lienzo.getBoundingClientRect();
@@ -83,11 +91,12 @@ export function crearReproductor({ lienzo, rotulo, alAvanzar, alCambiar, textoEn
     rotulo.style.left = lienzo.offsetLeft + Math.max(medio, Math.min(an - medio, encima * an)) + "px";
     dibujar();
   };
-  lienzo.onpointerup = () => { arrastrando = false; };
+  lienzo.onpointerup = e => { arrastrando = false; if (e.pointerType === "touch") quitarRotulo(); };
+  lienzo.onpointercancel = () => { arrastrando = false; quitarRotulo(); };
   lienzo.onpointerleave = quitarRotulo;
   lienzo.onkeydown = e => {
     const d = { ArrowLeft: -5, ArrowRight: 5 }[e.key];
-    if (d) { e.preventDefault(); saltar(audio.currentTime + d); }
+    if (d) { e.preventDefault(); saltar(ahora + d); }
   };
   new ResizeObserver(dibujar).observe(lienzo);
 
@@ -95,7 +104,7 @@ export function crearReproductor({ lienzo, rotulo, alAvanzar, alCambiar, textoEn
     dibujar,
     saltar,
     duracion,
-    get tiempo() { return audio.currentTime; },
+    get tiempo() { return ahora; },
     get sonando() { return !audio.paused; },
     // vivo: se está grabando en ella.
     poner(g, vivo = false) {
@@ -103,13 +112,14 @@ export function crearReproductor({ lienzo, rotulo, alAvanzar, alCambiar, textoEn
       if (url) URL.revokeObjectURL(url);
       grabacion = g;
       enVivo = vivo;
+      ahora = 0;
       url = g && !vivo ? URL.createObjectURL(g.wav()) : null;
       if (url) audio.src = url; else audio.removeAttribute("src");
       quitarRotulo();
     },
     alternar() {
       if (!grabacion || enVivo) return;
-      if (audio.paused) audio.play(); else audio.pause();
+      if (audio.paused) { if (audio.ended || ahora >= duracion() - 0.1) saltar(0); audio.play(); } else audio.pause();
     },
     parar: () => audio.pause(),
     velocidad(v) { audio.defaultPlaybackRate = audio.playbackRate = v; },
