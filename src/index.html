@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- La página no puede conectarse a ningún sitio: el audio y el texto no salen del ordenador. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob: data:; worker-src blob:; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>Dictado</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230d5c63'/%3E%3Cpath d='M8 13v6M13 9v14M18 12v8M23 14v4' stroke='white' stroke-width='2.6' stroke-linecap='round'/%3E%3C/svg%3E">
+<style>/*{estilos.css}*/</style>
+</head>
+<body>
+<header>
+  <h1>Dictado</h1>
+  <div class="grupo">
+    <button id="copiar" disabled>Copiar</button>
+    <button id="borrar" disabled>Borrar</button>
+  </div>
+  <div class="grupo" role="group" aria-labelledby="rotulo">
+    <span id="rotulo">Descargar en</span>
+    <button data-formato="txt" disabled>Texto</button>
+    <button data-formato="pdf" disabled>PDF</button>
+    <button data-formato="docx" disabled>Word</button>
+    <button data-formato="odt" disabled>ODT</button>
+  </div>
+</header>
+
+<main>
+  <textarea id="texto" aria-label="Texto" spellcheck="true" placeholder="Pulsa Dictar y habla, o abre un archivo de audio. El texto aparece aquí y puedes corregirlo a mano."></textarea>
+  <div id="vivo" hidden><span id="base"></span><span id="firme"></span><span id="provisional"></span></div>
+</main>
+
+<footer>
+  <button id="dictar" disabled title="Ctrl + Espacio"><i></i><span>Dictar</span></button>
+  <button id="abrir" disabled>Abrir audio…</button>
+  <input id="archivo" type="file" multiple hidden accept="audio/*,video/*,.mp3,.wav,.m4a,.aac,.ogg,.oga,.opus,.flac,.webm,.weba,.mp4,.mov">
+  <div id="actividad">
+    <canvas id="nivel" hidden></canvas>
+    <progress id="avance" max="1" value="0" hidden aria-label="Avance de la transcripción"></progress>
+    <p id="estado" role="status">Cargando el modelo de voz…</p>
+  </div>
+  <button id="licencias" class="enlace">Licencias</button>
+</footer>
+
+<dialog id="dlg-licencias">
+  <h2>Licencias</h2>
+  <p>El reconocimiento de voz usa <b>tinyasr</b> y su modelo para español, inglés, italiano y portugués (github.com/dkaraush/tinyasr), con licencia Apache 2.0. El modelo se entrenó sobre todo con YODAS v3, de ESPnet (CC BY 3.0).</p>
+  <p>La detección de voz usa <b>Silero VAD</b> (github.com/snakers4/silero-vad), con licencia MIT.</p>
+  <details><summary>Texto de las licencias</summary><pre>/*{licencias}*/</pre></details>
+  <form method="dialog"><button>Cerrar</button></form>
+</dialog>
+
+<script id="src-motor" type="text/plain">/*{motor.js}*/</script>
+<script>
+"use strict";
+/*{audio.js}*/
+/*{exportar.js}*/
+/*{app.js}*/
+</script>
+/*{recursos}*/
+</body>
+</html>
